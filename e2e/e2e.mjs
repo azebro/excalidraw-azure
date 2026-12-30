@@ -39,7 +39,7 @@ const waitForElements = async (p, minCount, timeout = 20000) => {
 // so localStorage is not updated on joining peers. Read live scene elements
 // via Excalidraw's clipboard serializer instead.
 const countCollabElements = async (p) => {
-  await p.locator("canvas.interactive").first().click({ position: { x: 100, y: 100 } });
+  await p.locator("canvas.interactive").first().click({ position: { x: 1150, y: 750 } });
   await p.evaluate(() => navigator.clipboard.writeText(""));
   await p.keyboard.press("ControlOrMeta+a");
   await p.keyboard.press("ControlOrMeta+c");
