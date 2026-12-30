@@ -52,7 +52,8 @@ if ($state -and $state.tenantId -ne $account.tenantId) {
 # --- Resolve the app registration ------------------------------------------------
 $appId = $state.appId
 if (-not $appId) {
-    $found = Invoke-Az ad app list --filter "displayName eq '$DisplayName'" -o json | ConvertFrom-Json
+    $escapedDisplayName = $DisplayName -replace "'", "''"
+    $found = Invoke-Az ad app list --filter "displayName eq '$escapedDisplayName'" -o json | ConvertFrom-Json
     if ($found.Count -gt 1) {
         throw "Multiple app registrations named '$DisplayName' exist. Put the intended appId in $localFile or use a unique -DisplayName."
     }
@@ -129,5 +130,5 @@ Write-LocalJson -Path $localFile -Object ([ordered]@{
 Write-Host "`nSaved to $localFile (gitignored, user-only ACL)." -ForegroundColor Green
 Write-Host "tenantId: $($account.tenantId)"
 Write-Host "appId:    $appId"
-Write-Host "Secret expires: $secretExpiry  -> rotate with: .\1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain' -RotateSecret; .\2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
-Write-Host "`nNext: run .\2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain'" -ForegroundColor Green
+Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain' -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
+Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain'" -ForegroundColor Green

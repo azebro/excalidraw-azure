@@ -1,8 +1,8 @@
 // E2E: built kitsteam frontend + our backend (Azurite) behind the local proxy.
-import { chromium } from "playwright-core";
+import { launchBrowser } from "./browser.mjs";
 
 const BASE = process.env.E2E_BASE_URL ?? "http://localhost:8099";
-const browser = await chromium.launch({ channel: "msedge", headless: true });
+const browser = await launchBrowser();
 const results = {};
 const errors = [];
 const api = [];

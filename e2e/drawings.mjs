@@ -2,10 +2,10 @@
 // Needs the local stack from e2e.mjs, with the backend started with
 // DEV_USER_ID=<any-guid> (stands in for the Easy Auth identity header).
 import assert from "node:assert/strict";
-import { chromium } from "playwright-core";
+import { launchBrowser } from "./browser.mjs";
 
 const BASE = process.env.E2E_BASE_URL ?? "http://localhost:8099";
-const browser = await chromium.launch({ channel: "msedge", headless: true });
+const browser = await launchBrowser();
 // Fail instead of hanging forever (e.g. on an unexpected browser dialog).
 const watchdog = setTimeout(() => {
   console.error("E2E watchdog: no completion after 10 minutes");

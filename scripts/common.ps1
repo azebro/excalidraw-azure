@@ -87,17 +87,157 @@ function Read-LocalJson {
 
 function Write-LocalJson {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Object)
-    $Object | ConvertTo-Json | Set-Content -Path $Path -Encoding utf8
-    # Restrict the file to the current user - it contains secrets. icacls only
-    # rewrites the DACL (Set-Acl round-trips the SACL too, which needs
-    # SeSecurityPrivilege on files whose ACL was already protected).
-    if ($IsWindows) {
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $out = & icacls $Path /inheritance:r /grant:r "${me}:(F)" 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "icacls failed for ${Path}: $out" }
-    } else {
-        chmod 600 $Path
+    # Create (if needed) and lock down permissions BEFORE writing secrets so
+    # there is no world-readable window (especially in shared temp dirs).
+    # icacls only rewrites the DACL (Set-Acl round-trips the SACL too, which
+    # needs SeSecurityPrivilege on files whose ACL was already protected).
+    $created = $false
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -ItemType File -Path $Path | Out-Null
+        $created = $true
     }
+    try {
+        if ($IsWindows) {
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $out = & icacls $Path /inheritance:r /grant:r "${me}:(F)" 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed for ${Path}: $out" }
+        } else {
+            $out = & chmod 600 -- $Path 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "chmod 600 failed for ${Path}: $out" }
+        }
+        $Object | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Path -Encoding utf8
+    } catch {
+        if ($created) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function ConvertFrom-QuotedTxtRecord {
+    <#
+      Extracts and concatenates quoted TXT record chunks on a single line
+      (as returned by dig/nslookup) while unescaping backslash-escaped chars.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Line)
+    $txtMatches = [regex]::Matches($Line, '"((?:[^"\\]|\\.)*)"')
+    if ($txtMatches.Count -gt 0) {
+        return -join ($txtMatches | ForEach-Object { [regex]::Replace($_.Groups[1].Value, '\\(.)', '$1') })
+    }
+    return $Line.Trim()
+}
+
+function ConvertFrom-DigOutput {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines,
+        [Parameter(Mandatory)][ValidateSet('CNAME', 'TXT')][string]$Type
+    )
+    $values = @()
+    foreach ($raw in @($Lines)) {
+        $line = "$raw".Trim()
+        if (-not $line -or $line.StartsWith(';')) { continue }
+        if ($Type -eq 'CNAME') {
+            $val = $line.TrimEnd('.')
+            if ($val) { $values += $val }
+        } else {
+            $val = ConvertFrom-QuotedTxtRecord -Line $line
+            if ($val) { $values += $val }
+        }
+    }
+    return ,$values
+}
+
+function ConvertFrom-NslookupOutput {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines,
+        [Parameter(Mandatory)][ValidateSet('CNAME', 'TXT')][string]$Type
+    )
+    $values = @()
+    foreach ($raw in @($Lines)) {
+        $line = "$raw".Trim()
+        if (-not $line) { continue }
+        if ($Type -eq 'CNAME') {
+            $m = [regex]::Match($line, 'canonical name\s*=\s*(\S+)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($m.Success) {
+                $val = $m.Groups[1].Value.TrimEnd('.')
+                if ($val) { $values += $val }
+            }
+        } else {
+            $m = [regex]::Match($line, 'text\s*=\s*(.+)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($m.Success) {
+                $val = ConvertFrom-QuotedTxtRecord -Line $m.Groups[1].Value
+                if ($val) { $values += $val }
+            }
+        }
+    }
+    return ,$values
+}
+
+function Resolve-DnsRecord {
+    <#
+    .SYNOPSIS
+      Cross-platform DNS lookup for CNAME and TXT records.
+    .DESCRIPTION
+      Uses Resolve-DnsName on Windows, and dig (falling back to nslookup) on
+      Linux/macOS. Returns an empty array when no matching record exists
+      (including NXDOMAIN/NODATA). Throws ErrorId 'DnsToolNotFound' if neither
+      dig nor nslookup is installed on non-Windows.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('CNAME', 'TXT')][string]$Type
+    )
+    $PSNativeCommandUseErrorActionPreference = $false
+    $cleanName = $Name.Trim()
+    if (-not $cleanName -or $cleanName -match '^[-+@]' -or $cleanName -match '\s') {
+        throw "Invalid DNS name: '$Name'"
+    }
+    if ($IsWindows) {
+        try {
+            $records = @(Resolve-DnsName -Name $cleanName -Type $Type -DnsOnly -ErrorAction Stop)
+        } catch {
+            # NXDOMAIN / DNS_INFO_NO_RECORDS: treat as not resolvable yet.
+            return ,@()
+        }
+        if ($Type -eq 'CNAME') {
+            $values = @($records | Where-Object { $_.Type -eq 'CNAME' -and $_.NameHost } | ForEach-Object { $_.NameHost.TrimEnd('.') })
+            return ,$values
+        }
+        $values = @($records | Where-Object { $_.Type -eq 'TXT' -and $_.Strings } | ForEach-Object { $_.Strings -join '' })
+        return ,$values
+    }
+
+    if (Get-Command dig -ErrorAction SilentlyContinue) {
+        $out = @(& dig +short +tries=2 +time=5 $cleanName $Type 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -ne 0) {
+            throw "dig lookup for $Type $cleanName failed (exit $LASTEXITCODE): $($out -join ' ')"
+        }
+        return ,(ConvertFrom-DigOutput -Lines $out -Type $Type)
+    }
+
+    if (Get-Command nslookup -ErrorAction SilentlyContinue) {
+        $out = @(& nslookup "-type=$Type" $cleanName 2>&1 | ForEach-Object { "$_" })
+        $joined = $out -join "`n"
+        $parsed = ConvertFrom-NslookupOutput -Lines $out -Type $Type
+        if ($LASTEXITCODE -ne 0 -and $parsed.Count -eq 0 -and $joined -notmatch "NXDOMAIN|can't find|No answer|Non-existent domain") {
+            throw "nslookup for $Type $cleanName failed (exit $LASTEXITCODE): $joined"
+        }
+        return ,$parsed
+    }
+
+    $err = [System.Management.Automation.ErrorRecord]::new(
+        [System.InvalidOperationException]::new("Neither 'dig' nor 'nslookup' is installed; cannot verify DNS records on this platform."),
+        'DnsToolNotFound',
+        [System.Management.Automation.ErrorCategory]::ResourceUnavailable,
+        $cleanName
+    )
+    $PSCmdlet.ThrowTerminatingError($err)
 }
 
 function Resolve-CustomDomainBinding {

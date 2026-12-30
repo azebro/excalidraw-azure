@@ -2,7 +2,9 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { io as ioClient } from "socket.io-client";
 import http from "node:http";
+import { Readable } from "node:stream";
 import { startServer, loadConfig } from "../src/server.js";
+import { createApiHandler, UploadBudget } from "../src/api.js";
 import { createMemoryStore, streamToBuffer } from "../src/blobStore.js";
 
 const quiet = { log() {}, warn() {}, error() {} };
@@ -160,6 +162,87 @@ test("upload budget: bytes stay reserved until the handler is done", async () =>
   } finally {
     await app2.close();
   }
+});
+
+test("upload budget: guards negative, float, and non-integer sizes", () => {
+  assert.throws(() => new UploadBudget(-1), RangeError);
+  assert.throws(() => new UploadBudget(1.5), RangeError);
+  const budget = new UploadBudget(100);
+  assert.throws(() => budget.tryAcquire(-10), RangeError);
+  assert.throws(() => budget.tryAcquire(1.5), RangeError);
+  assert.throws(() => budget.tryAcquire(NaN), RangeError);
+  assert.throws(() => budget.tryAcquire(Number.MAX_SAFE_INTEGER + 1), RangeError);
+  assert.equal(budget.used, 0);
+  assert.equal(budget.tryAcquire(40), true);
+  budget.release(-10);
+  budget.release(1.5);
+  assert.equal(budget.used, 40);
+  budget.release(40);
+  assert.equal(budget.used, 0);
+});
+
+test("readBody: malformed or negative Content-Length is rejected without corrupting UploadBudget", async () => {
+  const store = createMemoryStore();
+  const budget = new UploadBudget(1024);
+  const handle = createApiHandler({
+    store,
+    limits: { scene: 512, file: 256, drawing: 512 },
+    budget,
+    logger: quiet,
+  });
+
+  async function invoke(method, url, headers, body = "") {
+    const req = Readable.from(body ? [Buffer.from(body)] : []);
+    req.method = method;
+    req.url = url;
+    req.headers = headers;
+    let status = 0;
+    const outHeaders = {};
+    const chunks = [];
+    const res = {
+      headersSent: false,
+      setHeader(k, v) { outHeaders[k.toLowerCase()] = v; },
+      writeHead(code, hdrs = {}) {
+        status = code;
+        this.headersSent = true;
+        for (const [k, v] of Object.entries(hdrs)) outHeaders[k.toLowerCase()] = v;
+      },
+      end(chunk) { if (chunk) chunks.push(Buffer.from(chunk)); },
+      destroy() {},
+    };
+    await handle(req, res);
+    return { status, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+  }
+
+  for (const badLength of ["-100", "-1", "12.5", "abc", "", "10\n", ["10", "20"]]) {
+    const res = await invoke("POST", "/api/v2/scenes/", { "content-length": badLength }, "abc");
+    assert.equal(res.status, 400, `expected 400 for content-length=${JSON.stringify(badLength)}`);
+    assert.equal(res.body.error, "Invalid Content-Length");
+    assert.equal(budget.used, 0);
+  }
+
+  // Also verify JSON routes (readJson) preserve Invalid Content-Length instead of swallowing it.
+  const testUser = "11111111-2222-3333-4444-555555555555";
+  const jsonRes = await invoke(
+    "POST",
+    "/api/v2/me/workspaces",
+    { "x-ms-client-principal-id": testUser, "content-length": "-50" },
+    JSON.stringify({ name: "Alpha" }),
+  );
+  assert.equal(jsonRes.status, 400);
+  assert.equal(jsonRes.body.error, "Invalid Content-Length");
+  assert.equal(budget.used, 0);
+
+  // Digits-only Content-Length exceeding MAX_SAFE_INTEGER -> 413 Payload Too Large.
+  const hugeRes = await invoke("POST", "/api/v2/scenes/", { "content-length": "99999999999999999999" }, "abc");
+  assert.equal(hugeRes.status, 413);
+  assert.equal(hugeRes.body.error_class, "RequestTooLargeError");
+  assert.equal(budget.used, 0);
+
+  // Valid OWS-padded Content-Length succeeds and releases budget cleanly.
+  const okRes = await invoke("POST", "/api/v2/scenes/", { "content-length": " 3\t" }, "abc");
+  assert.equal(okRes.status, 200);
+  assert.equal(budget.used, 0);
 });
 
 test("health returns 503 when storage is unreachable; init retries", async () => {

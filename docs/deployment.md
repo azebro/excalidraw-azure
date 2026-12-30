@@ -78,7 +78,10 @@ cd scripts
 
 Alternatively, run
 `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`
-from `scripts/`; it pauses for DNS setup. Script 1 and `deploy-all.ps1`
+from `scripts/`; it pauses for DNS setup and forwards `-AdditionalUsers`,
+`-LocalDocker`, and `-SkipBuild`. All scripts run in PowerShell 7+ on
+Windows, Linux, and macOS (DNS checks use `Resolve-DnsName` on Windows and
+`dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all.ps1`
 require explicit subscription and domain values even on reruns. Script 2
 can restore these values from saved state for ordinary reruns, such as
 `./2-deploy-infra.ps1 -SkipBuild`; a fresh deployment (including
@@ -147,5 +150,5 @@ $appName = '<container-app>'
 $customDomain = 'draw.example.com' # replace with your deployed hostname
 az containerapp hostname list -g $resourceGroup -n $appName -o table # expect SniEnabled
 az containerapp revision list -g $resourceGroup -n $appName --query "[].{rev:name,health:properties.healthState,replicas:properties.replicas}" -o table
-curl.exe -sS -o NUL -w "%{http_code}`n" "https://$customDomain/api/v2/" # unauthenticated CLI request: expect 401
+(Invoke-WebRequest -Uri "https://$customDomain/api/v2/" -MaximumRedirection 0 -SkipHttpErrorCheck).StatusCode # unauthenticated CLI request: expect 401
 ```

@@ -62,15 +62,22 @@ const META_LIMIT = 8 * 1024;
  */
 export class UploadBudget {
   constructor(maxBytes) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new RangeError("maxBytes must be a non-negative safe integer");
+    }
     this.maxBytes = maxBytes;
     this.used = 0;
   }
   tryAcquire(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new RangeError("bytes must be a non-negative safe integer");
+    }
     if (this.used + bytes > this.maxBytes) return false;
     this.used += bytes;
     return true;
   }
   release(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) return;
     this.used = Math.max(0, this.used - bytes);
   }
 }
@@ -242,11 +249,12 @@ function drawingInfo(id, { etag, size, metadata, lastModified }, extra = {}) {
 }
 
 async function readJson(ctx, hint) {
+  const body = await readBody(ctx);
   try {
-    const parsed = JSON.parse((await readBody(ctx)).toString("utf8"));
+    const parsed = JSON.parse(body.toString("utf8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-  } catch (err) {
-    if (err instanceof PayloadTooLarge || err instanceof ServerBusy) throw err;
+  } catch {
+    // Fall through to BadRequest below.
   }
   throw new BadRequest(`Body must be JSON: ${hint}`);
 }
@@ -469,11 +477,20 @@ class BadRequest extends Error {}
  */
 async function readBody(ctx) {
   const { req, limit, budget } = ctx;
-  const declared = Number(req.headers["content-length"]);
-  const hasDeclared = req.headers["content-length"] !== undefined && Number.isFinite(declared);
-  if (hasDeclared && declared > limit) {
-    req.resume();
-    throw new PayloadTooLarge();
+  const rawLength = req.headers["content-length"];
+  let hasDeclared = false;
+  let declared = 0;
+  if (rawLength !== undefined) {
+    if (typeof rawLength !== "string" || !/^[ \t]*\d+[ \t]*$/.test(rawLength)) {
+      req.resume();
+      throw new BadRequest("Invalid Content-Length");
+    }
+    declared = Number(rawLength.trim());
+    if (!Number.isSafeInteger(declared) || declared > limit) {
+      req.resume();
+      throw new PayloadTooLarge();
+    }
+    hasDeclared = true;
   }
   // Reserve the declared size, or the route maximum for chunked uploads.
   const reserve = hasDeclared ? declared : limit;
