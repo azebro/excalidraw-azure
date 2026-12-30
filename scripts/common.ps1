@@ -146,7 +146,7 @@ function ConvertFrom-DigOutput {
             if ($val) { $values += $val }
         }
     }
-    return ,$values
+    return $values
 }
 
 function ConvertFrom-NslookupOutput {
@@ -174,7 +174,7 @@ function ConvertFrom-NslookupOutput {
             }
         }
     }
-    return ,$values
+    return $values
 }
 
 function Resolve-DnsRecord {
@@ -203,14 +203,14 @@ function Resolve-DnsRecord {
             $records = @(Resolve-DnsName -Name $cleanName -Type $Type -DnsOnly -ErrorAction Stop)
         } catch {
             # NXDOMAIN / DNS_INFO_NO_RECORDS: treat as not resolvable yet.
-            return ,@()
+            return @()
         }
         if ($Type -eq 'CNAME') {
             $values = @($records | Where-Object { $_.Type -eq 'CNAME' -and $_.NameHost } | ForEach-Object { $_.NameHost.TrimEnd('.') })
-            return ,$values
+            return $values
         }
         $values = @($records | Where-Object { $_.Type -eq 'TXT' -and $_.Strings } | ForEach-Object { $_.Strings -join '' })
-        return ,$values
+        return $values
     }
 
     if (Get-Command dig -ErrorAction SilentlyContinue) {
@@ -218,17 +218,18 @@ function Resolve-DnsRecord {
         if ($LASTEXITCODE -ne 0) {
             throw "dig lookup for $Type $cleanName failed (exit $LASTEXITCODE): $($out -join ' ')"
         }
-        return ,(ConvertFrom-DigOutput -Lines $out -Type $Type)
+        $parsed = @(ConvertFrom-DigOutput -Lines $out -Type $Type)
+        return $parsed
     }
 
     if (Get-Command nslookup -ErrorAction SilentlyContinue) {
         $out = @(& nslookup "-type=$Type" $cleanName 2>&1 | ForEach-Object { "$_" })
         $joined = $out -join "`n"
-        $parsed = ConvertFrom-NslookupOutput -Lines $out -Type $Type
+        $parsed = @(ConvertFrom-NslookupOutput -Lines $out -Type $Type)
         if ($LASTEXITCODE -ne 0 -and $parsed.Count -eq 0 -and $joined -notmatch "NXDOMAIN|can't find|No answer|Non-existent domain") {
             throw "nslookup for $Type $cleanName failed (exit $LASTEXITCODE): $joined"
         }
-        return ,$parsed
+        return $parsed
     }
 
     $err = [System.Management.Automation.ErrorRecord]::new(

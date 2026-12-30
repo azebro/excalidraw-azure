@@ -35,8 +35,43 @@ const waitForElements = async (p, minCount, timeout = 20000) => {
   return countEls(p);
 };
 
+// During live collaboration Excalidraw calls LocalData.pauseSave("collaboration"),
+// so localStorage is not updated on joining peers. Read live scene elements
+// via Excalidraw's clipboard serializer instead.
+const countCollabElements = async (p) => {
+  await p.locator("canvas.interactive").first().click({ position: { x: 100, y: 100 } });
+  await p.evaluate(() => navigator.clipboard.writeText(""));
+  await p.keyboard.press("ControlOrMeta+a");
+  await p.keyboard.press("ControlOrMeta+c");
+  await p.waitForTimeout(100);
+  await p.keyboard.press("Escape");
+  const text = await p.evaluate(() => navigator.clipboard.readText());
+  if (!text) return 0;
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed?.elements) ? parsed.elements.filter((e) => !e.isDeleted).length : 0;
+  } catch {
+    return 0;
+  }
+};
+
+const waitForCollabElements = async (p, minCount, timeout = 20000) => {
+  const deadline = Date.now() + timeout;
+  let last = 0;
+  while (Date.now() < deadline) {
+    last = await countCollabElements(p);
+    if (last >= minCount) return last;
+    await p.waitForTimeout(500);
+  }
+  throw new Error(`Timed out waiting for >= ${minCount} collab element(s) after ${timeout}ms (last=${last})`);
+};
+
 async function newPage(who, viewport = { width: 1280, height: 900 }) {
-  const ctx = await browser.newContext({ viewport, serviceWorkers: who === "A" ? "allow" : "block" });
+  const ctx = await browser.newContext({
+    viewport,
+    serviceWorkers: who === "A" ? "allow" : "block",
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
   const p = await ctx.newPage();
   openPages.push({ who, page: p });
   p.on("response", (r) => {
@@ -100,13 +135,19 @@ try {
   const roomInput = a.locator('input[value*="#room="]');
   await roomInput.waitFor({ timeout: 15000 });
   results.roomLink = await roomInput.inputValue();
+  const modalBg = a.locator(".Modal__background");
+  if (await modalBg.count()) {
+    await modalBg.first().click({ position: { x: 5, y: 5 } });
+    await modalBg.first().waitFor({ state: "detached", timeout: 5000 });
+  }
   await a.keyboard.press("Escape");
+  assert.equal(await modalBg.count(), 0, "Live collaboration modal should be closed");
 
   const b = await newPage("B");
   await b.goto(results.roomLink);
   await b.waitForSelector("canvas", { timeout: 20000 });
   await dismissNameDialog(b);
-  results.bElementsAfterJoin = await waitForElements(b, 1, 20000);
+  results.bElementsAfterJoin = await waitForCollabElements(b, 1, 20000);
   assert.ok(results.bElementsAfterJoin >= 1, "peer B should receive initial room state");
 
   await a.waitForTimeout(1000);
@@ -120,7 +161,7 @@ try {
   await a.waitForTimeout(100);
   await a.mouse.up();
   await a.keyboard.press("Escape");
-  results.bElementsAfterLiveDrawByA = await waitForElements(b, 2, 20000);
+  results.bElementsAfterLiveDrawByA = await waitForCollabElements(b, 2, 20000);
   assert.ok(results.bElementsAfterLiveDrawByA >= 2, "peer B should receive live draw from A");
 
   // Wait for periodic room save, then a brand-new joiner loads from storage.
@@ -129,7 +170,7 @@ try {
   await d.goto(results.roomLink);
   await d.waitForSelector("canvas", { timeout: 20000 });
   await dismissNameDialog(d);
-  results.freshJoinerElements = await waitForElements(d, 2, 25000);
+  results.freshJoinerElements = await waitForCollabElements(d, 2, 25000);
   assert.ok(results.freshJoinerElements >= 2, "late joiner D should load persisted room state");
 
   await a.screenshot({ path: "e2e-a.png" });

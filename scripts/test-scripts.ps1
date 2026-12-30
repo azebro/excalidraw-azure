@@ -66,29 +66,31 @@ Assert-Equal (ConvertFrom-QuotedTxtRecord -Line '"a\"b\\c"') 'a"b\c' 'escaped qu
 Assert-Equal (ConvertFrom-QuotedTxtRecord -Line 'plain-value') 'plain-value' 'unquoted TXT fallback'
 
 # ConvertFrom-DigOutput
-$digCname = ConvertFrom-DigOutput -Type CNAME -Lines @(
+$digCname = @(ConvertFrom-DigOutput -Type CNAME -Lines @(
     ';; connection timed out'
     ''
     'app.example.azurecontainerapps.io.'
-)
+))
+Assert-Equal $digCname.Count 1 'dig CNAME count'
 Assert-ArrayEqual $digCname @('app.example.azurecontainerapps.io') 'dig CNAME trims dot and ignores comments'
-$digTxt = ConvertFrom-DigOutput -Type TXT -Lines @(
+$digTxt = @(ConvertFrom-DigOutput -Type TXT -Lines @(
     '; comment'
     '"verify-1" "234"'
     '"other"'
-)
+))
+Assert-Equal $digTxt.Count 2 'dig TXT count'
 Assert-ArrayEqual $digTxt @('verify-1234', 'other') 'dig TXT parses chunks'
 Assert-Equal @(ConvertFrom-DigOutput -Type CNAME -Lines @()).Count 0 'dig empty output'
 
 # ConvertFrom-NslookupOutput
-$nsCname = ConvertFrom-NslookupOutput -Type CNAME -Lines @(
+$nsCname = @(ConvertFrom-NslookupOutput -Type CNAME -Lines @(
     'Server: 127.0.0.53'
     'draw.example.com canonical name = app.example.azurecontainerapps.io.'
-)
+))
 Assert-ArrayEqual $nsCname @('app.example.azurecontainerapps.io') 'nslookup CNAME'
-$nsTxt = ConvertFrom-NslookupOutput -Type TXT -Lines @(
+$nsTxt = @(ConvertFrom-NslookupOutput -Type TXT -Lines @(
     'asuid.draw.example.com text = "hello" "world"'
-)
+))
 Assert-ArrayEqual $nsTxt @('helloworld') 'nslookup TXT multi-chunk'
 Assert-Equal @(ConvertFrom-NslookupOutput -Type CNAME -Lines @("** server can't find x: NXDOMAIN")).Count 0 'nslookup NXDOMAIN'
 

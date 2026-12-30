@@ -280,3 +280,10 @@ Code review (before pushing PR):
 | 5 | Low | Failure `page.screenshot(...)` calls in `e2e/e2e.mjs` and `e2e/drawings.mjs` had no timeout | ✅ Fixed: added `timeout: 10000` |
 | 6 | Low | `Assert-ArrayEqual` in `scripts/test-scripts.ps1` joined elements with `|` | ✅ Fixed: compares `.Count` and elements individually with `-cne` |
 | 7 | Low | `CONTRIBUTING.md` heading mentioned lint without noting it runs in `ci.yml` | ✅ Fixed: clarified in `CONTRIBUTING.md` |
+
+Live-CI follow-up (PR #13, run `52832699347`):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `return ,$values` in `scripts/common.ps1` wrapped empty arrays so `@(ConvertFrom-DigOutput ...)` / `@(Resolve-DnsRecord ...)` reported `.Count -eq 1` | ✅ Fixed: removed unary `,` returns across `ConvertFrom-DigOutput`, `ConvertFrom-NslookupOutput`, and `Resolve-DnsRecord`; wrapped multi-item expectations with `@(...)` in `scripts/test-scripts.ps1` |
+| 2 | High | Excalidraw pauses `localStorage` saves (`LocalData.pauseSave("collaboration")`) during live collab, so `e2e/e2e.mjs` timed out waiting on `localStorage` even though `e2e-fail-B.png` showed the synced shape rendered; `Escape` also left the collab modal open on `A` | ✅ Fixed: granted clipboard permissions and added `countCollabElements` / `waitForCollabElements` via Excalidraw's clipboard serializer, and dismissed `.Modal__background` reliably after reading `roomLink` |
