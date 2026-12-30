@@ -99,16 +99,31 @@ cd scripts
 ```
 
 Alternatively, run
-`./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`
-from `scripts/`; it pauses for DNS setup and forwards `-AdditionalUsers`,
+`./deploy-all.ps1 -SubscriptionId $subscriptionId` (omit `-CustomDomain` to
+deploy on ACA's default `*.azurecontainerapps.io` hostname and skip the DNS
+pause and script 3, or pass `-CustomDomain $customDomain` to bind one now or
+later). `deploy-all.ps1` forwards `-AdditionalUsers`, `-AdditionalGroups`,
 `-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`, `-ImageTag`,
 `-WebImageDigest`, `-BackendImageDigest`, and `-PrebuiltImagePrefix`. All
 scripts run in PowerShell 7+ on Windows, Linux, and macOS (DNS checks use
-`Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all.ps1`
-require explicit subscription and domain values even on reruns. Script 2
-can restore these values from saved state for ordinary reruns, such as
-`./2-deploy-infra.ps1 -SkipBuild`; a fresh deployment (including
-`-NewDeployment`) needs explicit values.
+`Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1
+and `deploy-all.ps1` require `-SubscriptionId` explicitly even on reruns;
+`-CustomDomain` is optional. Script 2 can restore saved values for ordinary
+reruns, such as `./2-deploy-infra.ps1 -SkipBuild`; a fresh deployment
+(including `-NewDeployment`) needs `-SubscriptionId`.
+
+To assign a security-enabled Entra group instead of individual users (Entra
+ID P1/P2 required; direct group members only — nested groups are not
+supported for Enterprise App assignment), pass `-AdditionalGroups` to script 1
+or `deploy-all.ps1`. On Entra ID Free tenants, use `-AdditionalUsers`.
+
+To add a custom domain later to a default-hostname deployment:
+
+```powershell
+./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+./2-deploy-infra.ps1 -CustomDomain $customDomain -SkipBuild
+./3-configure-custom-domain.ps1
+```
 
 Script 1 registers the Entra app, requires assignment and assigns the
 deploying user. Script 2 deploys the Bicep foundation, builds the images

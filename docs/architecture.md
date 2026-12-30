@@ -267,13 +267,15 @@ room survives everyone leaving and the app scaling to zero.
 ## Identity & access
 
 - App registration: single-tenant (`AzureADMyOrg`) in the tenant that owns
-  the subscription; ID-token issuance on; redirect URIs
-  `https://draw.example.com/.auth/login/aad/callback` (replace the example
-  domain) and the default
+  the subscription; ID-token issuance on; redirect URIs: the default
   `https://<app>.<env>.<region>.azurecontainerapps.io/.auth/login/aad/callback`
-  (added by script 2).
+  (added by script 2) and optionally
+  `https://draw.example.com/.auth/login/aad/callback` (when `-CustomDomain`
+  is set).
 - Enterprise app: **assignment required**. Only the deploying user plus any
-  `-AdditionalUsers` can sign in; others need to be invited as guests first.
+  `-AdditionalUsers` (or security-enabled `-AdditionalGroups`, which requires
+  Entra ID P1/P2; Entra does not support nested groups for Enterprise App
+  assignment) can sign in; others need to be invited as guests first.
 - Client secret: 1 year; rotate with
   `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret`
   then `2-deploy-infra.ps1 -SkipBuild`.
@@ -323,10 +325,12 @@ and cuts ~$5/month.
                                 -> wait until issued -> bind --certificate (SNI) -> TLS check
 ```
 
-Supply your subscription and custom domain explicitly to script 1 and
-`deploy-all.ps1` on every run. Script 2 restores saved state for reruns;
-fresh deployments (including `-NewDeployment`) require explicit values.
-See the [README deployment examples](../README.md#deploy).
+Supply your subscription explicitly to script 1 and `deploy-all.ps1` on every
+run; `-CustomDomain` is optional (omit it to deploy on the default
+`*.azurecontainerapps.io` hostname, or pass it later to upgrade). Script 2
+restores saved state for reruns; fresh deployments (including
+`-NewDeployment`) require `-SubscriptionId`. See the
+[README deployment examples](../README.md#deploy).
 
 ## Future work
 

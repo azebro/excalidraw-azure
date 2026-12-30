@@ -2,14 +2,15 @@
 <#
 .SYNOPSIS
   Runs the full deployment: Entra app registration -> infra deploy ->
-  (pause for DNS setup) -> custom domain binding.
+  optional (pause for DNS setup -> custom domain binding).
 #>
 param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SubscriptionId,
     [string]$Location = "uksouth",
     [string]$ResourceGroupName = "rg-excalidraw",
-    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$CustomDomain,
+    [string]$CustomDomain = "",
     [string[]]$AdditionalUsers = @(),
+    [string[]]$AdditionalGroups = @(),
     [switch]$LocalDocker,
     [switch]$SkipBuild,
     [switch]$UsePrebuiltImages,
@@ -22,8 +23,11 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
-# Fail fast on invalid image options before mutating Entra ID.
-$existingState = Read-LocalJson (Join-Path $PSScriptRoot "deploy-output.local.json")
+$deployStateFile = Join-Path $PSScriptRoot "deploy-output.local.json"
+$existingState = Read-LocalJson $deployStateFile
+$existingEntra = Read-LocalJson (Join-Path $PSScriptRoot "entra-app.local.json")
+
+# Fail fast on invalid image/domain options before mutating Entra ID.
 [void](Resolve-ImageDeploymentConfig `
     -UsePrebuiltImages:$UsePrebuiltImages `
     -ImageTag $ImageTag `
@@ -35,17 +39,25 @@ $existingState = Read-LocalJson (Join-Path $PSScriptRoot "deploy-output.local.js
     -SavedState $existingState `
     -BoundParams $PSBoundParameters)
 
+$effectiveDomain = Resolve-CustomDomainConfig `
+    -CustomDomain $CustomDomain `
+    -SavedDomain $(if ($existingState) { $existingState.customDomain } else { '' }) `
+    -EntraDomain $(if ($existingEntra) { $existingEntra.customDomain } else { '' }) `
+    -HasBoundCustomDomain $PSBoundParameters.ContainsKey('CustomDomain') `
+    -SkipEntraCheck
+
 $step1Params = @{
     SubscriptionId = $SubscriptionId
-    CustomDomain   = $CustomDomain
 }
+if ($PSBoundParameters.ContainsKey('CustomDomain')) { $step1Params.CustomDomain = $effectiveDomain }
 if ($AdditionalUsers.Count -gt 0) { $step1Params.AdditionalUsers = $AdditionalUsers }
+if ($AdditionalGroups.Count -gt 0) { $step1Params.AdditionalGroups = $AdditionalGroups }
 & (Join-Path $PSScriptRoot "1-register-entra-app.ps1") @step1Params
 
 $step2Params = @{
     SubscriptionId = $SubscriptionId
-    CustomDomain   = $CustomDomain
 }
+if ($PSBoundParameters.ContainsKey('CustomDomain')) { $step2Params.CustomDomain = $effectiveDomain }
 if ($PSBoundParameters.ContainsKey('Location')) { $step2Params.Location = $Location }
 if ($PSBoundParameters.ContainsKey('ResourceGroupName')) { $step2Params.ResourceGroupName = $ResourceGroupName }
 if ($LocalDocker) { $step2Params.LocalDocker = $true }
@@ -58,7 +70,14 @@ if ($PSBoundParameters.ContainsKey('PrebuiltImagePrefix')) { $step2Params.Prebui
 
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot "2-deploy-infra.ps1") @step2Params
-if ($LASTEXITCODE) { throw "2-deploy-infra.ps1 reported an unhealthy deployment - fix before binding the domain." }
+if ($LASTEXITCODE) { throw "2-deploy-infra.ps1 reported an unhealthy deployment - fix before continuing." }
+
+$updatedState = Read-LocalJson $deployStateFile
+if (-not $updatedState -or [string]::IsNullOrWhiteSpace($updatedState.customDomain)) {
+    $fqdnHint = if ($updatedState -and $updatedState.defaultFqdn) { "https://$($updatedState.defaultFqdn)" } else { "the default ACA hostname printed above" }
+    Write-Host "`nDeployment complete (no custom domain configured). Browse to $fqdnHint and sign in with Entra ID." -ForegroundColor Green
+    exit 0
+}
 
 Write-Host "`nAdd the DNS records above at your DNS provider. Press Enter once they're live..." -ForegroundColor Yellow
 Read-Host | Out-Null

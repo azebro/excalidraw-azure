@@ -241,6 +241,164 @@ function Resolve-DnsRecord {
     $PSCmdlet.ThrowTerminatingError($err)
 }
 
+function Invoke-AzRestWithOutput {
+    # Runs `az rest` while capturing both stdout and stderr so Graph error
+    # bodies remain available for actionable diagnostics (e.g. Entra license
+    # restrictions on group-based app assignment).
+    $PSNativeCommandUseErrorActionPreference = $false
+    $out = @(& az rest @args 2>&1 | ForEach-Object { "$_" })
+    return @{
+        exitCode = $LASTEXITCODE
+        output   = ($out -join "`n").Trim()
+    }
+}
+
+function Format-ODataStringLiteral {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()][AllowEmptyString()][string]$Value = '')
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
+    return ($Value -replace "'", "''")
+}
+
+function Test-GuidString {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()][AllowEmptyString()][string]$Value = '')
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return ($Value.Trim() -match '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z')
+}
+
+function Resolve-NormalizedCustomDomain {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$CustomDomain = '',
+        [bool]$IsBound = $false
+    )
+    if ([string]::IsNullOrWhiteSpace($CustomDomain)) {
+        if ($IsBound) {
+            throw "-CustomDomain cannot be empty. Omit -CustomDomain to deploy on the default ACA hostname."
+        }
+        return ''
+    }
+    $d = $CustomDomain.Trim().ToLowerInvariant()
+    if ($d.Length -gt 253 -or $d -match '://|/|[:*\s]|\.\.' -or $d.StartsWith('.') -or $d.EndsWith('.')) {
+        throw "Invalid -CustomDomain '$CustomDomain'. Expected a hostname like 'draw.example.com' (no scheme, path, port, or wildcard)."
+    }
+    $labels = $d -split '\.'
+    if ($labels.Count -lt 2) {
+        throw "Invalid -CustomDomain '$CustomDomain'. Expected a fully qualified hostname like 'draw.example.com'."
+    }
+    foreach ($label in $labels) {
+        if ($label.Length -lt 1 -or $label.Length -gt 63 -or $label -cnotmatch '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z') {
+            throw "Invalid -CustomDomain '$CustomDomain'. Hostname label '$label' is invalid."
+        }
+    }
+    # Reject IPv4 literals such as 1.2.3.4 by requiring a letter in the TLD.
+    if ($labels[-1] -cnotmatch '[a-z]') {
+        throw "Invalid -CustomDomain '$CustomDomain'. Expected a DNS hostname, not an IP address."
+    }
+    return $d
+}
+
+function Resolve-CustomDomainConfig {
+    <#
+    .SYNOPSIS
+      Validates and resolves the optional custom domain across state files.
+    .DESCRIPTION
+      Allows deploying without a custom domain (default ACA hostname) and
+      permits the one-way upgrade from empty saved customDomain to a new
+      domain, while rejecting conflicting non-empty domains or silently
+      dropping an already-configured domain.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$CustomDomain = '',
+        [AllowNull()][AllowEmptyString()][string]$SavedDomain = '',
+        [AllowNull()][AllowEmptyString()][string]$EntraDomain = '',
+        [bool]$HasBoundCustomDomain = $false,
+        [switch]$SkipEntraCheck
+    )
+    $normalized = Resolve-NormalizedCustomDomain -CustomDomain $CustomDomain -IsBound $HasBoundCustomDomain
+    $saved = if ([string]::IsNullOrWhiteSpace($SavedDomain)) { '' } else { $SavedDomain.Trim().ToLowerInvariant() }
+    $entra = if ([string]::IsNullOrWhiteSpace($EntraDomain)) { '' } else { $EntraDomain.Trim().ToLowerInvariant() }
+
+    if ($saved) {
+        if ($HasBoundCustomDomain -and $normalized -cne $saved) {
+            throw "-CustomDomain '$normalized' differs from the existing deployment ('$saved') recorded in deploy-output.local.json. Use -NewDeployment for a separate stack, or move that file aside deliberately."
+        }
+        $effective = $saved
+    } else {
+        $effective = $normalized
+    }
+
+    if ($SkipEntraCheck) {
+        if (-not $saved -and $entra -and -not $HasBoundCustomDomain) {
+            throw "scripts/entra-app.local.json already configures customDomain '$entra'. Pass -CustomDomain $entra so deployment stays aligned."
+        }
+        if ($entra -and $effective -and $entra -cne $effective) {
+            throw "Entra app redirect URI is for '$entra' but deploying for '$effective'. Rerun ./1-register-entra-app.ps1 -SubscriptionId <id> -CustomDomain $effective."
+        }
+        if ($saved -and -not $entra) {
+            throw "deploy-output.local.json configures customDomain '$saved', but scripts/entra-app.local.json has no customDomain. Rerun ./1-register-entra-app.ps1 -SubscriptionId <id> -CustomDomain $saved."
+        }
+        return $effective
+    }
+
+    if ($entra -and $effective -and $entra -cne $effective) {
+        throw "Entra app redirect URI is for '$entra' but deploying for '$effective'. Rerun ./1-register-entra-app.ps1 -SubscriptionId <id> -CustomDomain $effective."
+    }
+    if ($entra -and -not $effective) {
+        throw "scripts/entra-app.local.json configures customDomain '$entra' but no -CustomDomain was supplied. Pass -CustomDomain $entra (or rerun 1-register-entra-app.ps1 for that domain)."
+    }
+    if (-not $entra -and $effective) {
+        throw "Entra app does not yet have a redirect URI for '$effective'. Run ./1-register-entra-app.ps1 -SubscriptionId <id> -CustomDomain $effective first."
+    }
+    return $effective
+}
+
+function Resolve-GroupLookupResult {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Query,
+        [AllowNull()][object[]]$Groups
+    )
+    $list = @($Groups | Where-Object { $_ })
+    if ($list.Count -eq 0) {
+        throw "Entra group '$Query' not found."
+    }
+    if ($list.Count -gt 1) {
+        $details = ($list | ForEach-Object { "'$($_.displayName)' (id=$($_.id), securityEnabled=$($_.securityEnabled))" }) -join ', '
+        throw "Multiple Entra groups match '$Query': $details. Pass the group's object ID GUID instead."
+    }
+    $group = $list[0]
+    if ($group.securityEnabled -ne $true) {
+        throw "Entra group '$($group.displayName)' ($($group.id)) is not security-enabled (securityEnabled=$($group.securityEnabled)). Only security-enabled groups can be assigned to an Enterprise Application."
+    }
+    return "$($group.id)"
+}
+
+function Format-GroupAssignmentError {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$GroupRef,
+        [AllowNull()][AllowEmptyString()][string]$RawError = ''
+    )
+    $detail = if ([string]::IsNullOrWhiteSpace($RawError)) { '(no error details returned)' } else { $RawError.Trim() }
+    $base = "Failed to assign Entra group '$GroupRef' to the app: $detail"
+    if ($detail -match 'license|licensing|premium|entitlement|\bplan\b|AAD_PREMIUM|\bP[12]\b|group[- ]based|assign groups') {
+        return "$base`nNote: Group-based Enterprise Application assignment requires Microsoft Entra ID P1 or P2. On Entra ID Free tenants, assign individual users with -AdditionalUsers instead."
+    }
+    if ($detail -match 'Authorization_RequestDenied|Request_BadRequest|Forbidden|Bad Request|\bHTTP\s+40[03]\b|\bstatus(?:\s*code)?\s*[:=]\s*40[03]\b') {
+        return "$base`nPossible causes: (1) this tenant uses Entra ID Free (group-based assignment requires P1/P2; use -AdditionalUsers instead), or (2) the signed-in account lacks permissions to assign app roles (Application Administrator, Cloud Application Administrator, or AppRoleAssignment.ReadWrite.All)."
+    }
+    return $base
+}
+
 function Resolve-CustomDomainBinding {
     <#
     .SYNOPSIS
@@ -261,12 +419,19 @@ function Resolve-CustomDomainBinding {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
-        [Parameter(Mandatory)][string]$Domain,
+        [AllowEmptyString()][string]$Domain = '',
         [Parameter(Mandatory)][string]$EnvironmentId,
         # The app's ingress.customDomains; $null when the app doesn't exist yet.
         [AllowNull()][object[]]$CurrentDomains,
         [AllowNull()][object[]]$ManagedCertificates
     )
+    if ([string]::IsNullOrWhiteSpace($Domain)) {
+        $bound = @($CurrentDomains | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace($_.name) })
+        if ($bound.Count -gt 0) {
+            throw "The app currently has custom domain(s) ($($bound.name -join ', ')) bound, but no -CustomDomain was specified. Refusing to redeploy and unbind them. Pass -CustomDomain <name> or remove the binding deliberately."
+        }
+        return @{ name = ''; certificateId = '' }
+    }
     $envPrefix = "$($EnvironmentId.TrimEnd('/'))/"
     $inEnvironment = { param($id) $id -and $id.StartsWith($envPrefix, [StringComparison]::OrdinalIgnoreCase) }
 

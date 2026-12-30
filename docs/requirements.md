@@ -23,7 +23,7 @@ The values below are examples, not a record of an existing deployment.
 | FR-3 | Drawings are stored online (server-side), not only in browser local storage | Shareable links + collaboration rooms persisted to Azure |
 | FR-4 | Real-time collaboration between signed-in users | Excalidraw "Live collaboration" via the room server |
 | FR-5 | Images embedded in drawings persist with the drawing | Stored via the storage backend `files` namespace |
-| FR-6 | Served on a user-selected custom domain over HTTPS (example: `draw.example.com`) | Free ACA-managed certificate |
+| FR-6 | Optionally served on a custom domain over HTTPS (example: `draw.example.com`) | Default `*.azurecontainerapps.io` hostname works out of the box; custom domain uses free ACA-managed cert and can be added later |
 | FR-7 | Users can group their My drawings into personal workspaces | Flat, private to the user, at most 50; a drawing is in zero or one workspace. Drawings without one show under a virtual **Personal** group (no migration). Create, rename and delete workspaces (deleting asks whether to delete or keep the drawings); move drawings by menu, drag and drop or bulk selection; "New drawing here"; the editor shows `Workspace / Drawing` |
 
 ## Non-functional requirements

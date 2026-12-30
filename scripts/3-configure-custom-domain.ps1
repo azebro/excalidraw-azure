@@ -22,6 +22,9 @@ $deploy = Read-LocalJson (Join-Path $PSScriptRoot "deploy-output.local.json")
 if (-not $deploy -or -not $deploy.containerAppName) {
     throw "Missing/incomplete scripts/deploy-output.local.json - run ./2-deploy-infra.ps1 first."
 }
+if ([string]::IsNullOrWhiteSpace($deploy.customDomain)) {
+    throw "No custom domain is configured in scripts/deploy-output.local.json (the app is currently using the default ACA hostname). To add one:`n  ./1-register-entra-app.ps1 -SubscriptionId '$($deploy.subscriptionId)' -CustomDomain '<your-domain>'`n  ./2-deploy-infra.ps1 -CustomDomain '<your-domain>' -SkipBuild`n  ./3-configure-custom-domain.ps1"
+}
 Set-TargetSubscription -SubscriptionId $deploy.subscriptionId | Out-Null
 
 $domain = $deploy.customDomain

@@ -63,7 +63,6 @@ $identityParams = [ordered]@{
     SubscriptionId    = 'subscriptionId'
     Location          = 'location'
     ResourceGroupName = 'resourceGroupName'
-    CustomDomain      = 'customDomain'
     NameSuffix        = 'nameSuffix'
 }
 foreach ($param in $identityParams.Keys) {
@@ -86,15 +85,20 @@ $imageConfig = Resolve-ImageDeploymentConfig `
     -SavedState $state `
     -BoundParams $PSBoundParameters
 
-if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or [string]::IsNullOrWhiteSpace($CustomDomain)) {
-    throw "Specify -SubscriptionId and -CustomDomain for a first or -NewDeployment run. Reruns restore these values from $stateFile."
+if ([string]::IsNullOrWhiteSpace($SubscriptionId)) {
+    throw "Specify -SubscriptionId for a first or -NewDeployment run. Reruns restore it from $stateFile."
 }
 
 $entra = Read-LocalJson (Join-Path $PSScriptRoot "entra-app.local.json")
 if (-not $entra) { throw "Missing scripts/entra-app.local.json - run ./1-register-entra-app.ps1 first." }
-if ($entra.customDomain -and $entra.customDomain -ne $CustomDomain) {
-    throw "Entra app redirect URI is for '$($entra.customDomain)' but deploying for '$CustomDomain'. Rerun 1-register-entra-app.ps1 -CustomDomain $CustomDomain."
+if ([string]::IsNullOrWhiteSpace($entra.clientSecret)) {
+    throw "scripts/entra-app.local.json has no clientSecret (a previous run of ./1-register-entra-app.ps1 may not have finished). Rerun ./1-register-entra-app.ps1 first."
 }
+$CustomDomain = Resolve-CustomDomainConfig `
+    -CustomDomain $CustomDomain `
+    -SavedDomain $(if ($state) { $state.customDomain } else { '' }) `
+    -EntraDomain $entra.customDomain `
+    -HasBoundCustomDomain $PSBoundParameters.ContainsKey('CustomDomain')
 
 $account = Set-TargetSubscription -SubscriptionId $SubscriptionId
 if ($entra.tenantId -ne $account.tenantId) {
@@ -105,16 +109,26 @@ if (-not $NameSuffix) {
     $NameSuffix = -join (1..6 | ForEach-Object { 'abcdefghijkmnpqrstuvwxyz23456789'[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32(32)] })
     Write-Host "New deployment - generated nameSuffix: $NameSuffix" -ForegroundColor Yellow
 } else {
-    Write-Host "Existing deployment: suffix=$NameSuffix rg=$ResourceGroupName location=$Location domain=$CustomDomain" -ForegroundColor Cyan
+    $domainLabel = if ($CustomDomain) { $CustomDomain } else { '(default ACA hostname)' }
+    Write-Host "Existing deployment: suffix=$NameSuffix rg=$ResourceGroupName location=$Location domain=$domainLabel" -ForegroundColor Cyan
 }
 
+# Only persist a newly upgraded customDomain after Stage 3 succeeds, so a
+# failed/typo'd upgrade doesn't get locked into deploy-output.local.json.
+$savedDomainForState = if ($state -and -not [string]::IsNullOrWhiteSpace($state.customDomain)) {
+    "$($state.customDomain)"
+} elseif (-not $state) {
+    $CustomDomain
+} else {
+    ''
+}
 function Save-State([hashtable]$extra) {
     $s = [ordered]@{
         subscriptionId    = $SubscriptionId
         location          = $Location
         resourceGroupName = $ResourceGroupName
         nameSuffix        = $NameSuffix
-        customDomain      = $CustomDomain
+        customDomain      = $savedDomainForState
     }
     if ($state) { foreach ($p in $state.PSObject.Properties) { if (-not $s.Contains($p.Name)) { $s[$p.Name] = $p.Value } } }
     foreach ($k in $extra.Keys) { $s[$k] = $extra[$k] }
@@ -205,19 +219,22 @@ $envId = $f.environmentId.value
 $envName = ($envId.TrimEnd('/') -split '/')[-1]
 
 # Keep the custom domain bound: app.bicep replaces ingress.customDomains on
-# every deployment. Any lookup failure or unexpected output aborts here
-# rather than unbinding it.
+# every deployment. Always check the live app (even when $CustomDomain is empty)
+# so a manually bound domain is never silently unbound.
 $appRaw = (Invoke-Az containerapp list -g $rg `
     --query "[?name=='$appName'] | [0].{name: name, domains: properties.configuration.ingress.customDomains}" `
     -o json) | Out-String
 if ([string]::IsNullOrWhiteSpace($appRaw)) { throw "az containerapp list returned no output; not redeploying without knowing the custom domain binding." }
 $appState = $appRaw | ConvertFrom-Json  # JSON null = the app doesn't exist yet
 if ($appState -and $appState.name -ne $appName) { throw "Unexpected az containerapp list output: $appRaw" }
-# --managed-certificates-only prints a preview warning on stderr; discard it.
-$certRaw = (& az containerapp env certificate list -g $rg -n $envName --managed-certificates-only -o json 2>$null) | Out-String
-if ($LASTEXITCODE -ne 0) { throw "az containerapp env certificate list failed; not redeploying without knowing the custom domain certificate." }
-if ($certRaw.Trim() -notmatch '^\[') { throw "Unexpected az containerapp env certificate list output (expected a JSON array): '$($certRaw.Trim())'" }
-$certs = @($certRaw | ConvertFrom-Json)
+$certs = @()
+if ($CustomDomain) {
+    # --managed-certificates-only prints a preview warning on stderr; discard it.
+    $certRaw = (& az containerapp env certificate list -g $rg -n $envName --managed-certificates-only -o json 2>$null) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "az containerapp env certificate list failed; not redeploying without knowing the custom domain certificate." }
+    if ($certRaw.Trim() -notmatch '^\[') { throw "Unexpected az containerapp env certificate list output (expected a JSON array): '$($certRaw.Trim())'" }
+    $certs = @($certRaw | ConvertFrom-Json)
+}
 $binding = Resolve-CustomDomainBinding -Domain $CustomDomain -EnvironmentId $envId `
     -CurrentDomains $(if ($appState) { @($appState.domains) } else { $null }) `
     -ManagedCertificates $certs
@@ -260,7 +277,9 @@ try {
     Remove-Item $paramsFile -Force -ErrorAction SilentlyContinue
 }
 $a = $app.properties.outputs
+$savedDomainForState = $CustomDomain
 $stage3State = @{
+    customDomain               = $CustomDomain
     defaultFqdn                = $a.defaultFqdn.value
     customDomainVerificationId = $a.customDomainVerificationId.value
     latestRevisionName         = $a.latestRevisionName.value
@@ -277,7 +296,7 @@ Save-State $stage3State
 # Lets you sign in via https://<app>.<env>.azurecontainerapps.io before (or
 # without) the custom domain. Merged into the existing redirect URIs.
 $defaultCallback = "https://$($a.defaultFqdn.value)/.auth/login/aad/callback"
-$uris = @(Invoke-Az ad app show --id $entra.appId --query web.redirectUris -o json | ConvertFrom-Json)
+$uris = @(Invoke-Az ad app show --id $entra.appId --query web.redirectUris -o json | ConvertFrom-Json | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 if ($uris -notcontains $defaultCallback) {
     Write-Host "Registering $defaultCallback on the Entra app..." -ForegroundColor Cyan
     Invoke-Az ad app update --id $entra.appId --web-redirect-uris @($uris + $defaultCallback) | Out-Null
@@ -356,9 +375,8 @@ if ($binding.name) {
         Write-Warning "Restore it with: ./3-configure-custom-domain.ps1 -Force"
     }
 }
-Save-State @{ lastCustomDomainCheck = $(if (-not $binding.name) { 'Not bound yet' } elseif (-not $domainOk) { 'FAILED' } elseif ($binding.certificateId) { 'OK' } else { 'Certificate pending' }) }
+Save-State @{ lastCustomDomainCheck = $(if (-not $CustomDomain) { 'Not configured' } elseif (-not $binding.name) { 'Not bound yet' } elseif (-not $domainOk) { 'FAILED' } elseif ($binding.certificateId) { 'OK' } else { 'Certificate pending' }) }
 
-$sub = ($CustomDomain -split '\.')[0]
 if ($healthy) {
     Write-Host "`nDeployment complete and healthy (Easy Auth enforcing sign-in, storage reachable)." -ForegroundColor Green
 } else {
@@ -370,7 +388,14 @@ Write-Host "Default hostname: https://$($a.defaultFqdn.value)"
 Write-Host "Web image:        $webImage"
 Write-Host "Backend image:    $backendImage"
 Write-Host "Drawings stored:  $($f.storageBlobEndpoint.value)$($f.storageContainerName.value)"
-if (-not $binding.certificateId) {
+if (-not $CustomDomain) {
+    Write-Host "`nNo custom domain configured - browse to https://$($a.defaultFqdn.value) and sign in with Entra ID." -ForegroundColor Green
+    Write-Host "To add a custom domain later:" -ForegroundColor DarkGray
+    Write-Host "  ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '<your-domain>'" -ForegroundColor DarkGray
+    Write-Host "  ./2-deploy-infra.ps1 -CustomDomain '<your-domain>' -SkipBuild" -ForegroundColor DarkGray
+    Write-Host "  ./3-configure-custom-domain.ps1" -ForegroundColor DarkGray
+} elseif (-not $binding.certificateId) {
+    $sub = ($CustomDomain -split '\.')[0]
     Write-Host "`nIf not done yet, add these DNS records at your DNS provider, then run ./3-configure-custom-domain.ps1 :" -ForegroundColor Yellow
     Write-Host "  CNAME  $sub        ->  $($a.defaultFqdn.value)"
     Write-Host "  TXT    asuid.$sub  ->  $($a.customDomainVerificationId.value)"

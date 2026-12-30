@@ -13,11 +13,15 @@
    - A client secret is only created on first run or with -RotateSecret,
      and is APPENDED (existing secrets keep working until you remove them).
    - The enterprise app is set to "assignment required" and the signed-in
-     user is assigned, so only explicitly assigned users can sign in.
+     user is assigned, so only explicitly assigned users/groups can sign in.
 
   Requires Entra rights to create app registrations in that tenant
   (Application Administrator / Cloud Application Administrator, or the
   tenant default "users can register applications" setting).
+
+.PARAMETER CustomDomain
+  Optional custom domain hostname (e.g. draw.example.com). Omit to deploy on
+  the default *.azurecontainerapps.io hostname; pass later to add one.
 
 .PARAMETER RotateSecret
   Append a fresh client secret (use for yearly rotation, then redeploy).
@@ -25,35 +29,86 @@
 .PARAMETER AdditionalUsers
   UPNs / object IDs of extra users to allow (they must exist in the tenant,
   e.g. as invited guests).
+
+.PARAMETER AdditionalGroups
+  Display names or object ID GUIDs of security-enabled Entra groups to allow.
+  Note: Group-based Enterprise App assignment requires Entra ID P1/P2 (direct
+  group members only — Entra does not support nested groups here). On Entra ID
+  Free tenants, use -AdditionalUsers.
 #>
 param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SubscriptionId,
-    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$CustomDomain,
+    [string]$CustomDomain = "",
     [string]$DisplayName = "",
     [int]$SecretYears = 1,
     [switch]$RotateSecret,
-    [string[]]$AdditionalUsers = @()
+    [string[]]$AdditionalUsers = @(),
+    [string[]]$AdditionalGroups = @()
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
-if (-not $DisplayName) { $DisplayName = "Excalidraw ($CustomDomain)" }
-
-$account = Set-TargetSubscription -SubscriptionId $SubscriptionId
 $localFile = Join-Path $PSScriptRoot "entra-app.local.json"
 $state = Read-LocalJson $localFile
-$redirectUri = "https://$CustomDomain/.auth/login/aad/callback"
+
+if ($PSBoundParameters.ContainsKey('CustomDomain')) {
+    $CustomDomain = Resolve-NormalizedCustomDomain -CustomDomain $CustomDomain -IsBound $true
+} elseif ($state -and -not [string]::IsNullOrWhiteSpace($state.customDomain)) {
+    $CustomDomain = Resolve-NormalizedCustomDomain -CustomDomain $state.customDomain -IsBound $false
+} else {
+    $CustomDomain = ""
+}
+
+$cleanUsers = @()
+foreach ($u in $AdditionalUsers) {
+    if ([string]::IsNullOrWhiteSpace($u)) { throw "-AdditionalUsers contains an empty entry." }
+    $cleanUsers += $u.Trim()
+}
+$cleanGroups = @()
+foreach ($g in $AdditionalGroups) {
+    if ([string]::IsNullOrWhiteSpace($g)) { throw "-AdditionalGroups contains an empty entry." }
+    $cleanGroups += $g.Trim()
+}
+
+if (-not $DisplayName) {
+    $DisplayName = if ($CustomDomain) { "Excalidraw ($CustomDomain)" } else { "Excalidraw (ACA)" }
+}
+
+$account = Set-TargetSubscription -SubscriptionId $SubscriptionId
+$redirectUri = if ($CustomDomain) { "https://$CustomDomain/.auth/login/aad/callback" } else { "" }
 
 if ($state -and $state.tenantId -ne $account.tenantId) {
     throw "entra-app.local.json belongs to tenant $($state.tenantId) but subscription is in $($account.tenantId). Move/delete the file deliberately before continuing."
 }
 
+# --- Resolve & validate users/groups before mutating Entra ID -------------------
+$userAssignments = @()
+$signedInId = (Invoke-Az ad signed-in-user show --query id -o tsv).Trim()
+$userAssignments += @{ id = $signedInId; label = 'signed-in user' }
+foreach ($u in $cleanUsers) {
+    $uid = (Invoke-Az ad user show --id $u --query id -o tsv).Trim()
+    $userAssignments += @{ id = $uid; label = $u }
+}
+
+$groupAssignments = @()
+foreach ($g in $cleanGroups) {
+    if (Test-GuidString $g) {
+        $grp = Invoke-Az ad group show --group $g --query "{id:id,displayName:displayName,securityEnabled:securityEnabled}" -o json | ConvertFrom-Json
+        $gid = Resolve-GroupLookupResult -Query $g -Groups @($grp)
+    } else {
+        $escapedGroup = Format-ODataStringLiteral $g
+        $grps = @(Invoke-Az ad group list --filter "displayName eq '$escapedGroup'" --query "[].{id:id,displayName:displayName,securityEnabled:securityEnabled}" -o json | ConvertFrom-Json)
+        $gid = Resolve-GroupLookupResult -Query $g -Groups $grps
+    }
+    $groupAssignments += @{ id = $gid; label = $g }
+}
+
 # --- Resolve the app registration ------------------------------------------------
 $appId = $state.appId
 if (-not $appId) {
-    $escapedDisplayName = $DisplayName -replace "'", "''"
-    $found = Invoke-Az ad app list --filter "displayName eq '$escapedDisplayName'" -o json | ConvertFrom-Json
+    $escapedDisplayName = Format-ODataStringLiteral $DisplayName
+    $found = @(Invoke-Az ad app list --filter "displayName eq '$escapedDisplayName'" -o json | ConvertFrom-Json)
     if ($found.Count -gt 1) {
         throw "Multiple app registrations named '$DisplayName' exist. Put the intended appId in $localFile or use a unique -DisplayName."
     }
@@ -65,18 +120,32 @@ if (-not $appId) {
 
 if (-not $appId) {
     Write-Host "Creating app registration '$DisplayName'..." -ForegroundColor Cyan
-    $app = Invoke-Az ad app create `
-        --display-name $DisplayName `
-        --sign-in-audience AzureADMyOrg `
-        --web-redirect-uris $redirectUri `
-        --enable-id-token-issuance true `
-        -o json | ConvertFrom-Json
+    if ($redirectUri) {
+        $app = Invoke-Az ad app create `
+            --display-name $DisplayName `
+            --sign-in-audience AzureADMyOrg `
+            --web-redirect-uris $redirectUri `
+            --enable-id-token-issuance true `
+            -o json | ConvertFrom-Json
+    } else {
+        $app = Invoke-Az ad app create `
+            --display-name $DisplayName `
+            --sign-in-audience AzureADMyOrg `
+            --enable-id-token-issuance true `
+            -o json | ConvertFrom-Json
+    }
     $appId = $app.appId
 } else {
     $app = Invoke-Az ad app show --id $appId -o json | ConvertFrom-Json
-    $uris = @($app.web.redirectUris) + $redirectUri | Where-Object { $_ } | Select-Object -Unique
     Write-Host "Ensuring redirect URIs and ID-token issuance on appId=$appId..." -ForegroundColor Cyan
-    Invoke-Az ad app update --id $appId --web-redirect-uris @uris --enable-id-token-issuance true | Out-Null
+    if ($redirectUri) {
+        $existingUris = @($app.web.redirectUris | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $uris = @($existingUris + $redirectUri | Select-Object -Unique)
+        Invoke-Az ad app update --id $appId --web-redirect-uris @uris --enable-id-token-issuance true | Out-Null
+    } else {
+        # Leave existing redirect URIs (e.g. defaultFqdn callback) untouched.
+        Invoke-Az ad app update --id $appId --enable-id-token-issuance true | Out-Null
+    }
 }
 
 # --- Service principal + assignment-required ------------------------------------
@@ -87,16 +156,44 @@ if ($LASTEXITCODE -ne 0 -or -not $sp) {
 }
 Invoke-Az ad sp update --id $sp.id --set appRoleAssignmentRequired=true | Out-Null
 
-$principals = @((Invoke-Az ad signed-in-user show --query id -o tsv))
-foreach ($u in $AdditionalUsers) {
-    $principals += (Invoke-Az ad user show --id $u --query id -o tsv)
+# Persist appId/servicePrincipalId before appRoleAssignedTo mutations so a
+# later failure (e.g. Entra ID Free rejecting group assignment) never loses
+# the app registration and causes a duplicate app on retry.
+Write-LocalJson -Path $localFile -Object ([ordered]@{
+    tenantId           = $account.tenantId
+    appId              = $appId
+    servicePrincipalId = $sp.id
+    clientSecret       = $(if ($state -and $state.clientSecret) { $state.clientSecret } else { '' })
+    clientSecretExpiry = $(if ($state -and $state.clientSecretExpiry) { $state.clientSecretExpiry } else { '' })
+    redirectUri        = $redirectUri
+    customDomain       = $CustomDomain
+})
+
+$defaultRoleId = '00000000-0000-0000-0000-000000000000'
+$assignedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$nextUrl = "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo"
+$pageCount = 0
+while ($nextUrl) {
+    $pageCount++
+    if ($pageCount -gt 100) {
+        throw "Exceeded 100 pages reading appRoleAssignedTo for service principal $($sp.id)."
+    }
+    if ($nextUrl -notmatch '^https://graph\.microsoft\.com/') {
+        throw "Unexpected @odata.nextLink host returned by Graph: '$nextUrl'"
+    }
+    $page = Invoke-Az rest --method GET --url $nextUrl -o json | ConvertFrom-Json
+    foreach ($item in @($page.value)) {
+        if ($item -and $item.principalId -and (-not $item.appRoleId -or $item.appRoleId -eq $defaultRoleId)) {
+            [void]$assignedSet.Add("$($item.principalId)")
+        }
+    }
+    $nextUrl = if ($page.PSObject.Properties['@odata.nextLink'] -and $page.'@odata.nextLink') { "$($page.'@odata.nextLink')" } else { $null }
 }
-$existing = Invoke-Az rest --method GET `
-    --url "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" -o json | ConvertFrom-Json
-foreach ($principalId in ($principals | Select-Object -Unique)) {
-    if ($existing.value.principalId -contains $principalId) { continue }
-    Write-Host "Assigning principal $principalId to the app..." -ForegroundColor Cyan
-    $body = @{ principalId = $principalId; resourceId = $sp.id; appRoleId = '00000000-0000-0000-0000-000000000000' } | ConvertTo-Json -Compress
+
+foreach ($entry in $userAssignments) {
+    if ($assignedSet.Contains($entry.id)) { continue }
+    Write-Host "Assigning user '$($entry.label)' ($($entry.id)) to the app..." -ForegroundColor Cyan
+    $body = @{ principalId = $entry.id; resourceId = $sp.id; appRoleId = $defaultRoleId } | ConvertTo-Json -Compress
     $bodyFile = New-TemporaryFile
     Set-Content -Path $bodyFile -Value $body -Encoding utf8
     try {
@@ -104,6 +201,24 @@ foreach ($principalId in ($principals | Select-Object -Unique)) {
             --url "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" `
             --headers "Content-Type=application/json" --body "@$bodyFile" | Out-Null
     } finally { Remove-Item $bodyFile -Force }
+    [void]$assignedSet.Add($entry.id)
+}
+
+foreach ($entry in $groupAssignments) {
+    if ($assignedSet.Contains($entry.id)) { continue }
+    Write-Host "Assigning group '$($entry.label)' ($($entry.id)) to the app..." -ForegroundColor Cyan
+    $body = @{ principalId = $entry.id; resourceId = $sp.id; appRoleId = $defaultRoleId } | ConvertTo-Json -Compress
+    $bodyFile = New-TemporaryFile
+    Set-Content -Path $bodyFile -Value $body -Encoding utf8
+    try {
+        $result = Invoke-AzRestWithOutput --method POST `
+            --url "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" `
+            --headers "Content-Type=application/json" --body "@$bodyFile"
+        if ($result.exitCode -ne 0) {
+            throw (Format-GroupAssignmentError -GroupRef $entry.label -RawError $result.output)
+        }
+    } finally { Remove-Item $bodyFile -Force }
+    [void]$assignedSet.Add($entry.id)
 }
 
 # --- Client secret -----------------------------------------------------------------
@@ -127,8 +242,9 @@ Write-LocalJson -Path $localFile -Object ([ordered]@{
     customDomain       = $CustomDomain
 })
 
+$domainArg = if ($CustomDomain) { " -CustomDomain '$CustomDomain'" } else { "" }
 Write-Host "`nSaved to $localFile (gitignored, user-only ACL)." -ForegroundColor Green
 Write-Host "tenantId: $($account.tenantId)"
 Write-Host "appId:    $appId"
-Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain' -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
-Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId' -CustomDomain '$CustomDomain'" -ForegroundColor Green
+Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId'$domainArg -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
+Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId'$domainArg" -ForegroundColor Green
