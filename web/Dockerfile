@@ -11,7 +11,7 @@ ARG EXCALIDRAW_REPO=https://github.com/kitsteam/excalidraw.git
 # kitsteam/excalidraw master @ 2026-03-07 ("Merge upstream prefixed files")
 ARG EXCALIDRAW_REF=dfbfb94b162e4e389aed8f60dc0e0acf1539af71
 
-FROM node:22-bookworm AS build
+FROM node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 AS build
 ARG EXCALIDRAW_REPO
 ARG EXCALIDRAW_REF
 WORKDIR /src
@@ -77,7 +77,7 @@ RUN yarn build:app:docker \
  && cp public/service-worker.js excalidraw-app/build/sw.js \
  && rm -f excalidraw-app/build/sw.js.map excalidraw-app/build/workbox-*.js*
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginx/nginx-unprivileged:1.30-alpine@sha256:b9d79d7aac95e04034fa9db151ec63d82bf3f9dd5fdeca24407901e1e9ff8509
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/excalidraw-app/build /usr/share/nginx/html
 EXPOSE 8080

@@ -291,7 +291,7 @@ room survives everyone leaving and the app scaling to zero.
 | Storage access | Entra RBAC only (shared keys and SAS disabled), role scoped to one container | Public endpoint (no VNet), but unusable without an Entra token for an authorised principal |
 | Data loss | Versioning, 30-day soft delete (blobs and container), `CanNotDelete` lock | LRS (single region) |
 | Abuse by authorised users | Per-route body limits, global upload budget (503), Socket.IO message/room limits, single replica | No per-user quotas or rate limits (personal/small-team scope); consider storage alerts |
-| Supply chain | Frontend and room relay built from pinned commit / lockfiles; base images `node:22`, `node:24-alpine`, `nginx-unprivileged:1.27-alpine` | Base images use version tags, not digests (see design review) |
+| Supply chain | Frontend and room relay built from pinned commit / lockfiles (`backend` and `e2e`); base images (`node:22-bookworm`, `node:24-alpine`, `nginx/nginx-unprivileged:1.30-alpine`) pinned by multi-arch `@sha256:` digest; GitHub Actions pinned by full commit SHA; Dependabot + weekly `kitsteam/excalidraw` drift check enabled | Upstream Excalidraw updates require manual patch review |
 | Secrets | Only the Entra client secret (ACA secret); passed to `az` via temp file; local state gitignored with user-only ACL | Manual yearly rotation |
 
 ## Cost (light personal use, UK South, USD)
@@ -329,5 +329,4 @@ See the [README deployment examples](../README.md#deploy).
 
 - My drawings: folders/search, thumbnails, and an option to encrypt
   drawings with a user-held key.
-- Pin base images by digest; Renovate/Dependabot for the kitsteam commit and npm deps.
 - GitHub Actions build → GHCR or ACR (OIDC) instead of local/ACR Tasks.

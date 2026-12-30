@@ -1,0 +1,141 @@
+name: Upstream Excalidraw Drift Check
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    name: Check kitsteam/excalidraw drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check pinned commit & patch compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PINNED_REF=$(grep -E '^ARG EXCALIDRAW_REF=' web/Dockerfile | head -n 1 | cut -d= -f2 | tr -d '[:space:]')
+          if ! printf '%s' "$PINNED_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Invalid EXCALIDRAW_REF in web/Dockerfile: '$PINNED_REF'"
+            exit 1
+          fi
+
+          DEFAULT_BRANCH=$(gh api repos/kitsteam/excalidraw --jq '.default_branch')
+          if ! printf '%s' "$DEFAULT_BRANCH" | grep -Eq '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'; then
+            echo "Invalid upstream default branch returned: '$DEFAULT_BRANCH'"
+            exit 1
+          fi
+          ENCODED_BRANCH=$(printf '%s' "$DEFAULT_BRANCH" | jq -sRr '@uri')
+          LATEST_SHA=$(gh api "repos/kitsteam/excalidraw/commits/${ENCODED_BRANCH}" --jq '.sha')
+          if ! printf '%s' "$LATEST_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Invalid upstream SHA returned: '$LATEST_SHA'"
+            exit 1
+          fi
+
+          MARKER='<!-- upstream-excalidraw-drift -->'
+          ISSUE_TITLE='chore: upstream kitsteam/excalidraw update available'
+          EXISTING_NUMBER=$(gh issue list --state open --limit 1000 --json number,title,body \
+            --jq "[.[] | select(((.body // \"\") | contains(\"${MARKER}\")) or .title == \"${ISSUE_TITLE}\")][0].number // empty")
+
+          if [ "$PINNED_REF" = "$LATEST_SHA" ]; then
+            {
+              echo "### Upstream Excalidraw check"
+              echo "- Status: **Up to date** (\`${PINNED_REF:0:12}\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$EXISTING_NUMBER" ]; then
+              gh issue close "$EXISTING_NUMBER" --comment "Pinned commit \`${PINNED_REF:0:12}\` matches upstream \`${DEFAULT_BRANCH}\`."
+            fi
+            exit 0
+          fi
+
+          COMPARE_JSON=$(gh api "repos/kitsteam/excalidraw/compare/${PINNED_REF}...${LATEST_SHA}" \
+            --jq '{status: .status, ahead_by: .ahead_by}')
+          COMPARE_STATUS=$(printf '%s' "$COMPARE_JSON" | jq -r '.status')
+          AHEAD_BY=$(printf '%s' "$COMPARE_JSON" | jq -r '.ahead_by')
+          if ! printf '%s' "$COMPARE_STATUS" | grep -Eq '^[a-z]+$'; then
+            COMPARE_STATUS="unknown"
+          fi
+          if ! printf '%s' "$AHEAD_BY" | grep -Eq '^[0-9]+$'; then
+            AHEAD_BY="0"
+          fi
+
+          rm -rf /tmp/upstream
+          git init -q /tmp/upstream
+          git -C /tmp/upstream remote add origin https://github.com/kitsteam/excalidraw.git
+          git -C /tmp/upstream fetch -q --depth 1 origin "$LATEST_SHA"
+          git -C /tmp/upstream checkout -q FETCH_HEAD
+
+          route_ok="fail"
+          sw_ok="fail"
+          sw_file_ok="fail"
+          patch_ok="fail"
+
+          if grep -qF '<Route path="/" element={<Start />} />' /tmp/upstream/excalidraw-app/index.tsx; then
+            route_ok="pass"
+          fi
+          if grep -q '^registerSW();$' /tmp/upstream/excalidraw-app/index.tsx; then
+            sw_ok="pass"
+          fi
+          if test -f /tmp/upstream/public/service-worker.js; then
+            sw_file_ok="pass"
+          fi
+          if git -C /tmp/upstream apply --check "$GITHUB_WORKSPACE/web/cloud-drawings/app-integration.patch" 2>/dev/null; then
+            patch_ok="pass"
+          fi
+
+          COMPARE_URL="https://github.com/kitsteam/excalidraw/compare/${PINNED_REF}...${LATEST_SHA}"
+          BODY=$(cat <<EOF
+          ${MARKER}
+          Automated weekly drift check detected new upstream commits in \`kitsteam/excalidraw\` (\`${DEFAULT_BRANCH}\`).
+
+          | Field | Value |
+          |---|---|
+          | Pinned \`EXCALIDRAW_REF\` | \`${PINNED_REF}\` |
+          | Upstream \`${DEFAULT_BRANCH}\` | \`${LATEST_SHA}\` |
+          | Compare status | \`${COMPARE_STATUS}\` (\`ahead_by\`: ${AHEAD_BY}) |
+          | Compare link | ${COMPARE_URL} |
+
+          ### Compatibility checks against \`${LATEST_SHA:0:12}\`
+          | Check | Result |
+          |---|---|
+          | Landing route line (\`<Route path="/" element={<Start />} />\`) | ${route_ok} |
+          | Service worker line (\`registerSW();\`) | ${sw_ok} |
+          | Self-unregistering \`public/service-worker.js\` exists | ${sw_file_ok} |
+          | \`git apply --check web/cloud-drawings/app-integration.patch\` | ${patch_ok} |
+
+          To update, bump \`EXCALIDRAW_REF\` in \`web/Dockerfile\`, resolve any failed checks above, and open a PR so CI runs the full build and E2E suite.
+          EOF
+          )
+
+          printf '%s\n' "$BODY" >> "$GITHUB_STEP_SUMMARY"
+
+          BODY_FILE=$(mktemp)
+          printf '%s\n' "$BODY" > "$BODY_FILE"
+          trap 'rm -f "$BODY_FILE"' EXIT
+
+          if [ -n "$EXISTING_NUMBER" ]; then
+            gh issue edit "$EXISTING_NUMBER" --body-file "$BODY_FILE"
+          else
+            HAS_DEPS_LABEL=$(gh label list --limit 100 --json name --jq 'map(select(.name == "dependencies")) | length')
+            if [ "$HAS_DEPS_LABEL" -gt 0 ]; then
+              gh issue create --title "$ISSUE_TITLE" --label dependencies --body-file "$BODY_FILE"
+            else
+              gh issue create --title "$ISSUE_TITLE" --body-file "$BODY_FILE"
+            fi
+          fi
