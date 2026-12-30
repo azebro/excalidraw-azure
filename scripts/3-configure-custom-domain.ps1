@@ -20,29 +20,55 @@ $ErrorActionPreference = "Stop"
 
 $deploy = Read-LocalJson (Join-Path $PSScriptRoot "deploy-output.local.json")
 if (-not $deploy -or -not $deploy.containerAppName) {
-    throw "Missing/incomplete scripts/deploy-output.local.json - run .\2-deploy-infra.ps1 first."
+    throw "Missing/incomplete scripts/deploy-output.local.json - run ./2-deploy-infra.ps1 first."
 }
 Set-TargetSubscription -SubscriptionId $deploy.subscriptionId | Out-Null
 
 $domain = $deploy.customDomain
-$sub, $zone = $domain -split '\.', 2
+$expectedFqdn = "$($deploy.defaultFqdn)".TrimEnd('.')
 
 Write-Host "Checking DNS for $domain..." -ForegroundColor Cyan
 $dnsOk = $true
+$dnsToolMissing = $false
 try {
-    $cname = Resolve-DnsName -Name $domain -Type CNAME -DnsOnly -ErrorAction Stop | Where-Object Type -eq 'CNAME'
-    if ($cname.NameHost -ne $deploy.defaultFqdn) {
-        Write-Warning "CNAME points to '$($cname.NameHost)', expected '$($deploy.defaultFqdn)'."
+    $cnames = @(Resolve-DnsRecord -Name $domain -Type CNAME)
+    if ($cnames.Count -eq 0) {
+        Write-Warning "CNAME $domain not resolvable yet."
         $dnsOk = $false
-    } else { Write-Host "CNAME OK -> $($cname.NameHost)" -ForegroundColor Green }
-} catch { Write-Warning "CNAME $domain not resolvable yet."; $dnsOk = $false }
-try {
-    $txt = Resolve-DnsName -Name "asuid.$sub.$zone" -Type TXT -DnsOnly -ErrorAction Stop
-    if (($txt.Strings -join '') -ne $deploy.customDomainVerificationId) {
-        Write-Warning "asuid TXT value does not match the verification ID."
+    } elseif ($cnames -inotcontains $expectedFqdn) {
+        Write-Warning "CNAME points to '$($cnames -join ', ')', expected '$expectedFqdn'."
         $dnsOk = $false
-    } else { Write-Host "asuid TXT OK" -ForegroundColor Green }
-} catch { Write-Warning "TXT asuid.$sub.$zone not resolvable yet."; $dnsOk = $false }
+    } else {
+        Write-Host "CNAME OK -> $expectedFqdn" -ForegroundColor Green
+    }
+} catch {
+    if ($_.FullyQualifiedErrorId -like 'DnsToolNotFound*') {
+        Write-Warning "$($_.Exception.Message) Install dnsutils/bind-tools or rerun with -Force."
+        $dnsOk = $false
+        $dnsToolMissing = $true
+    } else {
+        Write-Warning "CNAME lookup for $domain failed: $($_.Exception.Message)"
+        $dnsOk = $false
+    }
+}
+
+if (-not $dnsToolMissing) {
+    try {
+        $txts = @(Resolve-DnsRecord -Name "asuid.$domain" -Type TXT)
+        if ($txts.Count -eq 0) {
+            Write-Warning "TXT asuid.$domain not resolvable yet."
+            $dnsOk = $false
+        } elseif ($txts -notcontains $deploy.customDomainVerificationId) {
+            Write-Warning "asuid TXT value does not match the verification ID."
+            $dnsOk = $false
+        } else {
+            Write-Host "asuid TXT OK" -ForegroundColor Green
+        }
+    } catch {
+        Write-Warning "TXT lookup for asuid.$domain failed: $($_.Exception.Message)"
+        $dnsOk = $false
+    }
+}
 
 if (-not $dnsOk -and -not $Force) {
     $answer = Read-Host "DNS checks did not all pass. Continue anyway? (y/n)"

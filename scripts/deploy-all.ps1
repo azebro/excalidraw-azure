@@ -8,13 +8,32 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SubscriptionId,
     [string]$Location = "uksouth",
     [string]$ResourceGroupName = "rg-excalidraw",
-    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$CustomDomain
+    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$CustomDomain,
+    [string[]]$AdditionalUsers = @(),
+    [switch]$LocalDocker,
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 
-& (Join-Path $PSScriptRoot "1-register-entra-app.ps1") -SubscriptionId $SubscriptionId -CustomDomain $CustomDomain
-& (Join-Path $PSScriptRoot "2-deploy-infra.ps1") -SubscriptionId $SubscriptionId -Location $Location -ResourceGroupName $ResourceGroupName -CustomDomain $CustomDomain
+$step1Params = @{
+    SubscriptionId = $SubscriptionId
+    CustomDomain   = $CustomDomain
+}
+if ($AdditionalUsers.Count -gt 0) { $step1Params.AdditionalUsers = $AdditionalUsers }
+& (Join-Path $PSScriptRoot "1-register-entra-app.ps1") @step1Params
+
+$step2Params = @{
+    SubscriptionId = $SubscriptionId
+    CustomDomain   = $CustomDomain
+}
+if ($PSBoundParameters.ContainsKey('Location')) { $step2Params.Location = $Location }
+if ($PSBoundParameters.ContainsKey('ResourceGroupName')) { $step2Params.ResourceGroupName = $ResourceGroupName }
+if ($LocalDocker) { $step2Params.LocalDocker = $true }
+if ($SkipBuild) { $step2Params.SkipBuild = $true }
+
+$global:LASTEXITCODE = 0
+& (Join-Path $PSScriptRoot "2-deploy-infra.ps1") @step2Params
 if ($LASTEXITCODE) { throw "2-deploy-infra.ps1 reported an unhealthy deployment - fix before binding the domain." }
 
 Write-Host "`nAdd the DNS records above at your DNS provider. Press Enter once they're live..." -ForegroundColor Yellow

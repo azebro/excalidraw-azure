@@ -60,7 +60,7 @@ if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or [string]::IsNullOrWhiteSpa
 }
 
 $entra = Read-LocalJson (Join-Path $PSScriptRoot "entra-app.local.json")
-if (-not $entra) { throw "Missing scripts/entra-app.local.json - run .\1-register-entra-app.ps1 first." }
+if (-not $entra) { throw "Missing scripts/entra-app.local.json - run ./1-register-entra-app.ps1 first." }
 if ($entra.customDomain -and $entra.customDomain -ne $CustomDomain) {
     throw "Entra app redirect URI is for '$($entra.customDomain)' but deploying for '$CustomDomain'. Rerun 1-register-entra-app.ps1 -CustomDomain $CustomDomain."
 }
@@ -98,7 +98,7 @@ Write-Host "`n[1/3] Deploying foundation (infra/main.bicep)..." -ForegroundColor
 $found = Invoke-Az deployment sub create `
     --name "excalidraw-foundation-$NameSuffix" `
     --location $Location `
-    --template-file (Join-Path $repoRoot "infra\main.bicep") `
+    --template-file (Join-Path $repoRoot "infra" "main.bicep") `
     --parameters location=$Location resourceGroupName=$ResourceGroupName nameSuffix=$NameSuffix `
     -o json | ConvertFrom-Json
 $f = $found.properties.outputs
@@ -203,7 +203,7 @@ try {
     $app = Invoke-Az deployment group create `
         --name "excalidraw-app-$NameSuffix" `
         --resource-group $rg `
-        --template-file (Join-Path $repoRoot "infra\app.bicep") `
+        --template-file (Join-Path $repoRoot "infra" "app.bicep") `
         --parameters "@$paramsFile" `
         -o json | ConvertFrom-Json
 } finally {
@@ -296,7 +296,7 @@ if ($binding.name) {
         }
     }
     if (-not $domainOk) {
-        Write-Warning "Restore it with: .\3-configure-custom-domain.ps1 -Force"
+        Write-Warning "Restore it with: ./3-configure-custom-domain.ps1 -Force"
     }
 }
 Save-State @{ lastCustomDomainCheck = $(if (-not $binding.name) { 'Not bound yet' } elseif (-not $domainOk) { 'FAILED' } elseif ($binding.certificateId) { 'OK' } else { 'Certificate pending' }) }
@@ -313,10 +313,10 @@ Write-Host "Default hostname: https://$($a.defaultFqdn.value)"
 Write-Host "Images:           $loginServer/excalidraw-{web,backend}:$tag"
 Write-Host "Drawings stored:  $($f.storageBlobEndpoint.value)$($f.storageContainerName.value)"
 if (-not $binding.certificateId) {
-    Write-Host "`nIf not done yet, add these DNS records at your DNS provider, then run .\3-configure-custom-domain.ps1 :" -ForegroundColor Yellow
+    Write-Host "`nIf not done yet, add these DNS records at your DNS provider, then run ./3-configure-custom-domain.ps1 :" -ForegroundColor Yellow
     Write-Host "  CNAME  $sub        ->  $($a.defaultFqdn.value)"
     Write-Host "  TXT    asuid.$sub  ->  $($a.customDomainVerificationId.value)"
 } else {
     Write-Host "Custom domain:    https://$($binding.name) $(if ($domainOk) { '(TLS OK)' } else { '(FAILED - see above)' })"
 }
-if (-not $healthy -or -not $domainOk) { exit 1 }
+if (-not $healthy -or -not $domainOk) { exit 1 } else { exit 0 }

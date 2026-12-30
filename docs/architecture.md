@@ -285,6 +285,7 @@ room survives everyone leaving and the app scaling to zero.
 | Area | Control | Residual risk |
 |---|---|---|
 | User access | Easy Auth on all paths; assignment-required app | — |
+| Browser & HTTP hardening | nginx sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy` across static, API, and Socket.IO locations; backend validates `Content-Length` as a non-negative safe integer before acquiring upload budget | Full `script-src` / `style-src` CSP not yet enforced (tracked separately) |
 | Data confidentiality | Client-side E2E encryption for share links and rooms; storage encryption at rest; HTTPS only | An authorised user with a link can read that drawing (by design) |
 | My drawings | Scoped to the Easy Auth user ID (`users/<oid>/`); no cross-user access | Stored as plain JSON (not E2E encrypted): readable by anyone with data-plane access to the storage account |
 | Storage access | Entra RBAC only (shared keys and SAS disabled), role scoped to one container | Public endpoint (no VNet), but unusable without an Entra token for an authorised principal |

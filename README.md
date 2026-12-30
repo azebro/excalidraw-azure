@@ -45,7 +45,7 @@ infra/main.bicep        stage 1 (subscription scope): RG, Log Analytics, ACA env
 infra/app.bicep         stage 2: Container App + Easy Auth
 infra/modules/          logAnalytics, containerAppsEnvironment, registry, storage, identity
 scripts/                1-register-entra-app, 2-deploy-infra, 3-configure-custom-domain, deploy-all
-e2e/                    local browser E2E harness (Playwright + Edge)
+e2e/                    local browser E2E harness (Playwright + Chromium/Edge)
 docs/                   requirements, architecture, storage options, design reviews, deployment runbook
 ```
 
@@ -85,7 +85,10 @@ certificate. Until the binding is `SniEnabled`, browsers get
 just rerun it, and it picks up where it left off.
 
 Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`,
-which runs all three and pauses for the DNS step. Script 1 and `deploy-all`
+which runs all three and pauses for the DNS step (it also forwards
+`-AdditionalUsers`, `-LocalDocker`, and `-SkipBuild`). The scripts work in
+PowerShell 7+ on Windows, Linux, and macOS (script 3 uses `Resolve-DnsName`
+on Windows and `dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all`
 require both values explicitly on every run. Script 2 can restore them from
 saved state for reruns; a fresh deployment (including `-NewDeployment`) needs
 explicit values. The scripts are idempotent. State lives in gitignored
@@ -132,7 +135,7 @@ saved to `scripts/logs/`.
 ## Local development & tests
 
 ```powershell
-cd backend; npm install; npm test                  # 30 unit tests (in-memory store)
+cd backend; npm install; npm test                  # 32 unit tests (in-memory store)
 
 # Integration against Azurite (Blob emulator):
 npx -p azurite@3 azurite-blob --location .azurite   # separate terminal
@@ -154,8 +157,11 @@ delete with unassign or with drawings):
    My drawings test, `DEV_USER_ID=<any GUID>`. This stands in for the
    Easy Auth identity header; never set it in Azure.
 4. Run `node e2e/proxy.mjs <excalidraw-app/build>`.
-5. Run `cd e2e; npm install; npm test; npm run test:drawings`. This needs
-   Microsoft Edge installed.
+5. Run `cd e2e; npm install; npm test; npm run test:drawings`. By default
+   this launches Playwright's bundled Chromium (`npx playwright-core install chromium`)
+   and falls back to installed Microsoft Edge or Google Chrome. Set
+   `E2E_BROWSER_CHANNEL` (for example `msedge`, `chrome`, or `chromium`) to
+   pin a specific browser.
 
 ## Known limitations
 
@@ -178,7 +184,7 @@ delete with unassign or with drawings):
 | ACR build failed | Full log in `scripts/logs/acr-<run>-<image>.log`; the last 60 lines are printed on failure |
 | `curl` gets 401 but a browser gets a "Redirecting to login page..." page | Expected: that's Easy Auth's fragment-preserving login interstitial |
 | `ERR_CONNECTION_RESET` on the custom domain | The hostname isn't bound to a certificate yet (`az containerapp hostname list` shows `Disabled`). Rerun script 3, which waits for the cert and binds it |
-| Custom-domain bind fails | Check `Resolve-DnsName $customDomain -Type CNAME` and `Resolve-DnsName "asuid.$customDomain" -Type TXT`, then rerun script 3 |
+| Custom-domain bind fails | Check CNAME/TXT records (`Resolve-DnsName` on Windows, or `dig +short $customDomain CNAME` and `dig +short "asuid.$customDomain" TXT` on Linux/macOS), then rerun script 3 |
 | "Server busy" on save | Upload budget hit. Retry, or raise `UPLOAD_BUDGET_BYTES` in `infra/app.bicep` |
 
 ## License

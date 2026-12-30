@@ -208,3 +208,36 @@ Code review (before publishing):
 | 4 | Medium | `backend/package-lock.json` contained legacy `sha1-` integrity hashes | ✅ Regenerated cleanly against `https://registry.npmjs.org` (0 `sha1-` hashes) and verified `npm ci` + all 30 backend unit tests |
 | 5 | Medium | `SECURITY.md` points to GitHub Private Vulnerability Reporting, which is off by default on new repos | ✅ Enabled Private Vulnerability Reporting on `azebro/excalidraw-azure` at creation time |
 | 6 | Low | `docs/architecture.md` referenced the design review for GHCR cost trade-offs instead of Future work | ✅ Updated `docs/architecture.md` to link to `#future-work` |
+
+## Round 8 — Cross-platform scripts, E2E Chromium fallback, and request/header hardening (2026-12-30)
+
+Implemented GitHub Issue #1: cross-platform PowerShell 7 deployment scripts,
+`readBody` / `UploadBudget` hardening, consistent nginx security headers, and
+Chromium fallback in the E2E harness.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `Write-LocalJson` wrote secret JSON before running `chmod 600` / `icacls` (TOCTOU window in `/tmp` and world-readable file on `chmod` failure) | ✅ Fixed: creates empty file first, applies `icacls` / `chmod 600 --` (checking `$LASTEXITCODE` and removing newly created file on error), then writes JSON |
+| 2 | High | `2-deploy-infra.ps1` reached EOF without `exit 0`, so a non-fatal native command could leave `$LASTEXITCODE` non-zero and falsely fail `deploy-all.ps1` | ✅ Fixed: explicit `exit 0` on healthy path in `2-deploy-infra.ps1` and `$global:LASTEXITCODE = 0` before calling it in `deploy-all.ps1` |
+| 3 | High | Windows `Resolve-DnsName` CNAME path needed explicit `Type -eq 'CNAME' -and $_.NameHost` filtering so SOA/A responses don't throw | ✅ Fixed: filters `Type -eq 'CNAME' -and $_.NameHost` before trimming trailing `.` |
+| 4 | Medium | NXDOMAIN/NODATA contract differed between Windows (`Resolve-DnsName` throws) and Linux/macOS (`dig +short` returns `@()`) | ✅ Fixed: `Resolve-DnsRecord` returns `@()` on NXDOMAIN/NODATA across all platforms and throws `DnsToolNotFound` only when neither `dig` nor `nslookup` is installed |
+| 5 | Medium | `dig` / `nslookup` parsing edge cases (timeout `;;` lines, leading `-`/`+`/`@` names, escaped TXT quotes, double timeout fallback) | ✅ Fixed: extracted `ConvertFrom-QuotedTxtRecord`, `ConvertFrom-DigOutput`, and `ConvertFrom-NslookupOutput`; validated `$Name`; fall back to `nslookup` only when `dig` is absent; query `asuid.$domain` directly |
+| 6 | Medium | `readJson()` in `backend/src/api.js` caught and overwrote `BadRequest("Invalid Content-Length")` and aborted-stream errors | ✅ Fixed: moved `await readBody(ctx)` outside `readJson()`'s `try/catch` |
+| 7 | Medium | `UploadBudget` accepted floats/unsafe integers and `Content-Length` `.trim()` accepted `\n` / Unicode whitespace | ✅ Fixed: `Number.isSafeInteger` + `>= 0` in `UploadBudget` and `/^[ \t]*\d+[ \t]*$/` OWS-only validation in `readBody()` |
+| 8 | Medium | `e2e/browser.mjs` needed case-insensitive `"chromium"` handling and per-attempt failure diagnostics | ✅ Fixed: case-insensitive `"chromium"`, logs chosen browser to `stderr` only, aggregates all attempt failures with install hints |
+| 9 | Low | Repeated security headers across nginx locations and real nginx verification | 📝 Explicit per-location headers kept in `web/nginx.conf` (matches existing pattern without modifying `web/Dockerfile`) |
+| 10 | Low | `deploy-all.ps1` should splat parameters and forward `-Location`/`-ResourceGroupName` only when explicitly passed | ✅ Fixed: splats parameters and checks `$PSBoundParameters.ContainsKey(...)` |
+
+Code review (after implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Low | `Resolve-DnsRecord` allowed whitespace-only `$Name` after `.Trim()`, passing an empty argument to `dig`/`nslookup` | ✅ Fixed: added `-not $cleanName` check before the regex guard in `scripts/common.ps1` |
+| 2 | Low | Under PowerShell 7.3+ with `$PSNativeCommandUseErrorActionPreference = $true`, `nslookup` exiting `1` on NXDOMAIN/NODATA could throw before inspecting `$LASTEXITCODE` | ✅ Fixed: set `$PSNativeCommandUseErrorActionPreference = $false` locally inside `Resolve-DnsRecord` |
+| 3 | Low | Remaining Windows/Edge-only wording in `README.md` (layout + troubleshooting) and `docs/deployment.md` (`curl.exe -o NUL`) | ✅ Fixed: updated to Chromium/Edge, `Resolve-DnsName` / `dig`, and cross-platform `Invoke-WebRequest` |
+| 4 | Low | New `readBody` unit test in `backend/test/server.test.js` forward-referenced `const ALICE` declared later in the file | ✅ Fixed: replaced with a local `testUser` constant |
+| 5 | Low | `Write-LocalJson` used default `ConvertTo-Json` depth (2) | ✅ Fixed: added `-Depth 10` safeguard in `scripts/common.ps1` |
+
+Verification note: `pwsh`, Docker daemon access, and `nginx` are unavailable in this local environment, so PowerShell 7 syntax and `web/nginx.conf` were verified by independent static review. Run `docker build web` (or `nginx -t` inside the container) and a `pwsh` smoke check where available before deploying to Azure.
