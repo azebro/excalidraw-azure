@@ -225,7 +225,7 @@ Assert-Throws {
 Assert-Throws {
     Resolve-ImageDeploymentConfig -SkipBuild -WebImageDigest $wDigest -BackendImageDigest $bDigest -SavedState $preState `
         -BoundParams @{ SkipBuild = $true; WebImageDigest = $wDigest; BackendImageDigest = $bDigest }
-} 'differs from saved tag/digests' 'SkipBuild rejects tag->digest switch'
+} 'differ from saved tag/digests' 'SkipBuild rejects tag->digest switch'
 
 # Real PSBoundParametersDictionary binding check (mirrors 2-deploy-infra.ps1 / deploy-all.ps1).
 function Invoke-ImageConfigWrapper {
