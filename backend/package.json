@@ -1,0 +1,23 @@
+{
+  "name": "excalidraw-azure-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Excalidraw collaboration relay (Socket.IO) + storage API backed by Azure Blob Storage",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@azure/identity": "^4.13.0",
+    "@azure/storage-blob": "^12.29.1",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

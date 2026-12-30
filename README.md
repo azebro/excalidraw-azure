@@ -1,0 +1,186 @@
+# Excalidraw on Azure Container Apps
+
+Self-hosted [Excalidraw](https://excalidraw.com) with Entra ID sign-in, live
+collaboration, and drawings stored in Azure Blob Storage. It runs as one
+Azure Container App that scales to zero. Expected cost is about $5–12 a
+month for light use.
+
+- **Deployment inputs:** choose your own Azure subscription, deploying
+  account, and custom domain (examples use `https://draw.example.com`).
+- **Deployment runbook:** see [docs/deployment.md](docs/deployment.md) for
+  the step-by-step setup and post-deploy verification checklist.
+
+## How it works
+
+```
+Browser ──HTTPS──> ACA ingress ──> Easy Auth (Entra ID) ──> web (nginx :8080)
+                                                             ├─ /            Excalidraw SPA
+                                                             ├─ /api/v2/*  ─┐
+                                                             └─ /socket.io ─┴─> backend (Node :3002) ──> Blob Storage
+```
+
+- **web**: Excalidraw (the Firebase-free [kitsteam fork](https://github.com/kitsteam/excalidraw)),
+  built from a pinned commit with same-origin URLs. Its landing page and
+  PWA service worker are patched out.
+- **backend**: Socket.IO collaboration relay plus the storage API, writing
+  to Blob with a managed identity. There are no keys or passwords.
+- **My drawings**: a per-user cloud library. Save the canvas once and it
+  autosaves to Blob from then on; open it from any browser you sign in
+  from. It's scoped to your Entra identity. Group drawings into personal
+  **workspaces**; anything not in one shows under **Personal**.
+- Share links and collaboration rooms are end-to-end encrypted in the
+  browser, so the server only stores ciphertext. My drawings are stored as
+  plain JSON, protected by sign-in, per-user scoping and Azure encryption
+  at rest.
+
+Details: [docs/architecture.md](docs/architecture.md) · deployment runbook: [docs/deployment.md](docs/deployment.md) · requirements: [docs/requirements.md](docs/requirements.md) ·
+storage options: [docs/data-storage-options.md](docs/data-storage-options.md) · reviews: [docs/design-review.md](docs/design-review.md)
+
+## Repository layout
+
+```
+backend/                Node service: collab relay + Blob storage API (+ tests)
+web/                    Dockerfile building the Excalidraw frontend + nginx.conf
+infra/main.bicep        stage 1 (subscription scope): RG, Log Analytics, ACA env, ACR, Storage, identity
+infra/app.bicep         stage 2: Container App + Easy Auth
+infra/modules/          logAnalytics, containerAppsEnvironment, registry, storage, identity
+scripts/                1-register-entra-app, 2-deploy-infra, 3-configure-custom-domain, deploy-all
+e2e/                    local browser E2E harness (Playwright + Edge)
+docs/                   requirements, architecture, storage options, design reviews, deployment runbook
+```
+
+## Prerequisites
+
+- PowerShell 7+, Azure CLI (with the `containerapp` extension), Bicep (`az bicep upgrade`)
+- Signed in with your deploying account, with **Owner** on the selected subscription
+  (role assignments are created). You also need rights to create app
+  registrations in the subscription's Entra tenant.
+- Access to your DNS provider for the custom domain's zone
+- No local Docker needed: images build in Azure with `az acr build`.
+
+```powershell
+$subscriptionId = '<subscription-id>' # replace with your subscription ID
+$customDomain = 'draw.example.com'   # replace with a hostname in your DNS zone
+az login --tenant <tenant-of-subscription>
+az account set --subscription $subscriptionId
+```
+
+## Deploy
+
+```powershell
+cd scripts
+./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+# Entra app: assignment required, you assigned
+./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+# foundation -> az acr build (web ~5-10 min) -> Container App -> health gate
+# Add at your DNS provider (values printed by step 2):
+#   CNAME  draw        -> <ACA default hostname>
+#   TXT    asuid.draw  -> <verification ID>
+./3-configure-custom-domain.ps1   # verifies DNS, requests the free managed cert, waits for it, binds (SNI), checks TLS
+```
+
+Script 3 usually takes 5–20 minutes while DigiCert issues the
+certificate. Until the binding is `SniEnabled`, browsers get
+`ERR_CONNECTION_RESET` on the custom domain. If the script times out,
+just rerun it, and it picks up where it left off.
+
+Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`,
+which runs all three and pauses for the DNS step. Script 1 and `deploy-all`
+require both values explicitly on every run. Script 2 can restore them from
+saved state for reruns; a fresh deployment (including `-NewDeployment`) needs
+explicit values. The scripts are idempotent. State lives in gitignored
+`scripts/*.local.json` files (user-only ACL). The Entra client secret is
+the only secret, so keep a copy in a password manager. ACR build logs are
+saved to `scripts/logs/`.
+
+> Before DNS is set up, you can already sign in at the default
+> `https://<app>.<env>.<region>.azurecontainerapps.io` hostname printed by
+> step 2. Script 2 registers its callback on the Entra app.
+
+> If `az acr build` is unavailable for your subscription type, start
+> Docker locally and use `./2-deploy-infra.ps1 -LocalDocker`.
+
+### Verify after deploying
+
+1. Open your custom domain (example: `https://draw.example.com`) →
+   Entra sign-in → the editor opens.
+2. **Share → Live collaboration → Start session**. Open the link in a
+   private window, sign in, and check that you land in the same room and
+   that edits sync both ways.
+3. **Share → Export to link**. Close all tabs, reopen the link, and check
+   that the drawing loads.
+4. Click **My drawings** (top right) → **Save to My drawings**. Edit the
+   drawing, wait for `Saved`, then open My drawings in a private window and
+   check that the drawing opens with your edits.
+5. In the Azure portal: the storage account → container `excalidraw`
+   should contain `scenes/…`, `rooms/…` and `users/…` blobs.
+
+## Operations
+
+| Task | How |
+|---|---|
+| Redeploy after code changes | `./2-deploy-infra.ps1` (keeps the custom domain bound and fails if its TLS breaks) |
+| Config-only redeploy | `./2-deploy-infra.ps1 -SkipBuild` |
+| Add a user | Invite them as a guest in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -AdditionalUsers user@example.com` |
+| Rotate Entra secret (yearly; expiry in `entra-app.local.json`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
+| Update Excalidraw | Bump `EXCALIDRAW_REF` in `web/Dockerfile`, run the local E2E, redeploy |
+| Logs | `az containerapp logs show -g rg-excalidraw -n <app> --container backend --follow`, or Log Analytics `ContainerAppConsoleLogs_CL` |
+| Restore a drawing | Blob versioning and soft delete keep 30 days of history (portal → container → blob → Versions) |
+| TLS certificate | Free ACA-managed DigiCert cert, auto-renewed. Keep the `draw` CNAME in place, and if you ever add CAA records, allow `digicert.com`. Check with `az containerapp hostname list -g rg-excalidraw -n <app> -o table` (expect `SniEnabled`) |
+| Tear down | Remove the `protect-drawings` lock on the storage account, then `az group delete -n rg-excalidraw` |
+
+## Local development & tests
+
+```powershell
+cd backend; npm install; npm test                  # 30 unit tests (in-memory store)
+
+# Integration against Azurite (Blob emulator):
+npx -p azurite@3 azurite-blob --location .azurite   # separate terminal
+$env:AZURE_STORAGE_CONNECTION_STRING = "<Azurite dev connection string>"
+node test/azurite.integration.mjs
+```
+
+**Browser E2E** (share link, live collab between 3 browsers, late joiner,
+no service worker; and My drawings: save, autosave, open elsewhere,
+conflict, reload, rename, delete, plus workspaces: create, new drawing
+here, move by menu, drag and drop and bulk, grouping and order, rename,
+delete with unassign or with drawings):
+
+1. Build the frontend the same way `web/Dockerfile` does, outside the repo
+   (or `docker build --target build web` and copy out
+   `/src/excalidraw-app/build`).
+2. Run Azurite.
+3. Start the backend with `AZURE_STORAGE_CONNECTION_STRING` and, for the
+   My drawings test, `DEV_USER_ID=<any GUID>`. This stands in for the
+   Easy Auth identity header; never set it in Azure.
+4. Run `node e2e/proxy.mjs <excalidraw-app/build>`.
+5. Run `cd e2e; npm install; npm test; npm run test:drawings`. This needs
+   Microsoft Edge installed.
+
+## Known limitations
+
+- Drawings that aren't saved to **My drawings** autosave only in the
+  browser (upstream behaviour).
+- My drawings are not end-to-end encrypted (unlike share links and
+  rooms). A linked drawing open in two places at once gets a conflict
+  prompt rather than live merging; use live collaboration for that.
+- Cold start of about 5–15 s after idle (scale to zero).
+- Single replica by design (collaboration rooms are held in memory).
+- No offline/PWA mode (deliberately disabled behind sign-in).
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `AADSTS50105` / not assigned | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -AdditionalUsers user@example.com` |
+| Sign-in error about ID tokens | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain` (it enables ID-token issuance) |
+| Health gate fails | `az containerapp logs show … --container backend`. Look for `storage not ready` (RBAC still propagating: wait and rerun with `-SkipBuild`) |
+| ACR build failed | Full log in `scripts/logs/acr-<run>-<image>.log`; the last 60 lines are printed on failure |
+| `curl` gets 401 but a browser gets a "Redirecting to login page..." page | Expected: that's Easy Auth's fragment-preserving login interstitial |
+| `ERR_CONNECTION_RESET` on the custom domain | The hostname isn't bound to a certificate yet (`az containerapp hostname list` shows `Disabled`). Rerun script 3, which waits for the cert and binds it |
+| Custom-domain bind fails | Check `Resolve-DnsName $customDomain -Type CNAME` and `Resolve-DnsName "asuid.$customDomain" -Type TXT`, then rerun script 3 |
+| "Server busy" on save | Upload budget hit. Retry, or raise `UPLOAD_BUDGET_BYTES` in `infra/app.bicep` |
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,67 @@
+# Requirements
+
+## Context
+
+Self-hosted [Excalidraw](https://github.com/excalidraw/excalidraw) whiteboard
+for personal / small-team use, hosted on Azure under a subscription you select.
+The values below are examples, not a record of an existing deployment.
+
+| Item | Value |
+|---|---|
+| Azure subscription | `<subscription-id>` (select explicitly) |
+| Deploying identity | `<deploying-account>` with the required subscription and tenant permissions |
+| Public URL | `https://draw.example.com` (replace with your custom domain) |
+| DNS provider | Your provider (example zone `example.com`) |
+| Preferred region | UK South |
+
+## Functional requirements
+
+| ID | Requirement | Notes |
+|---|---|---|
+| FR-1 | Users can draw in Excalidraw in the browser | Standard Excalidraw editor |
+| FR-2 | Users must sign in with Microsoft Entra ID before accessing anything | Applies to the app, collaboration and storage API |
+| FR-3 | Drawings are stored online (server-side), not only in browser local storage | Shareable links + collaboration rooms persisted to Azure |
+| FR-4 | Real-time collaboration between signed-in users | Excalidraw "Live collaboration" via the room server |
+| FR-5 | Images embedded in drawings persist with the drawing | Stored via the storage backend `files` namespace |
+| FR-6 | Served on a user-selected custom domain over HTTPS (example: `draw.example.com`) | Free ACA-managed certificate |
+| FR-7 | Users can group their My drawings into personal workspaces | Flat, private to the user, at most 50; a drawing is in zero or one workspace. Drawings without one show under a virtual **Personal** group (no migration). Create, rename and delete workspaces (deleting asks whether to delete or keep the drawings); move drawings by menu, drag and drop or bulk selection; "New drawing here"; the editor shows `Workspace / Drawing` |
+
+## Non-functional requirements
+
+| ID | Requirement | Target |
+|---|---|---|
+| NFR-1 | Hosting platform | Azure Container Apps (ACA) |
+| NFR-2 | Compute and data scale to zero when idle | `minReplicas: 0`; Blob Storage (pay per GB/op) |
+| NFR-3 | Low monthly cost | Target ≤ ~$10/mo at light usage; no Azure Front Door, no database server |
+| NFR-4 | Durability | Saved drawings must survive restarts / scale-to-zero / redeploys |
+| NFR-5 | Security | All endpoints behind Entra ID; TLS only; secrets never committed to git |
+| NFR-6 | Repeatable deployment | Infrastructure as code (Bicep) + scripted steps |
+| NFR-7 | Cold-start tolerance | A ~10–30 s first-request delay after idle is acceptable |
+| NFR-8 | Operability | Logs in Log Analytics; simple, documented redeploy / rollback |
+
+## Constraints & assumptions
+
+- **Subscription and tenant selection.** Choose the subscription and its
+  Entra tenant explicitly. A personal Microsoft account can own a
+  subscription whose tenant is a "Default Directory" in which that
+  account is a member/owner. App registration and who-can-sign-in depend on that
+  tenant (see [architecture.md](architecture.md#identity--access)).
+- **Images are built from this repo.** The maintained Firebase-free
+  frontend (kitsteam fork) must be rebuilt for a single hostname, and the
+  backend is custom. Images are built with `az acr build` (no local Docker
+  needed) into a Basic ACR.
+- **Excalidraw upstream has no official persistence backend.** Persistence
+  is provided by `backend/` on Azure Blob Storage (see
+  [data-storage-options.md](data-storage-options.md)).
+- **End-to-end encryption.** Excalidraw encrypts shared scenes and collab
+  traffic client-side; the encryption key lives in the URL fragment (`#key=`)
+  and is never sent to the server. The server stores ciphertext only.
+- **My drawings (added later).** Each signed-in user has a cloud library
+  of named drawings that autosave while open, keyed by their Entra object
+  ID. These are protected by sign-in and Azure encryption at rest, not
+  end-to-end encryption.
+
+## Out of scope (phase 1)
+- WAF / CDN / Azure Front Door
+- Multi-region or zone-redundant deployment
+- Excalidraw+ features, AI features

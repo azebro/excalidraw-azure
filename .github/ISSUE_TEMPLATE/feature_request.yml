@@ -1,0 +1,99 @@
+name: Feature request
+description: Propose a new capability for the self-hosted Excalidraw on Azure.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the feature well enough that someone can implement it without asking follow-up questions.
+        Constraints that always apply are listed in [docs/requirements.md](https://github.com/azebro/excalidraw-azure/blob/main/docs/requirements.md): Entra ID sign-in, Blob Storage only (no database), scale to zero, and a low monthly cost.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: User story. "As a <who>, I want <what>, so that <why>."
+      placeholder: As a signed-in user, I want to …, so that …
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: Background
+      description: How it works today, and the relevant files, routes, blob paths or docs.
+      placeholder: |
+        Today …
+        Relevant code: `backend/src/api.js` …
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and rules
+      description: Decisions already made, such as ownership, cardinality, defaults, limits, naming rules and migration.
+      placeholder: |
+        - **Ownership:** …
+        - **Limits:** …
+        - **Existing data:** …
+    validations:
+      required: true
+
+  - type: textarea
+    id: requirements
+    attributes:
+      label: Functional requirements
+      description: Behaviour as a checklist, grouped by area (for example backend, UI or editor).
+      placeholder: |
+        ### Area
+        - [ ] …
+    validations:
+      required: true
+
+  - type: textarea
+    id: technical
+    attributes:
+      label: Technical notes
+      description: Storage model, API shape, concurrency, security and the options considered with their trade-offs. Say which decisions are left to the implementer.
+      placeholder: |
+        1. **Option A (suggested).** …
+        2. **Option B.** …
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Verifiable outcomes. The tests and docs items below are always required.
+      value: |
+        - [ ] …
+        - [ ] Users cannot read or modify another user's data (where applicable).
+        - [ ] Backend unit tests (`backend/test/server.test.js`) cover the change.
+        - [ ] Browser E2E (`e2e/`) covers user-facing flows.
+        - [ ] `docs/` (requirements, architecture) and the README are updated.
+        - [ ] An independent review is recorded in `docs/design-review.md` (see AGENTS.md).
+    validations:
+      required: true
+
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What this issue explicitly does not cover.
+      placeholder: |
+        - …
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: areas
+    attributes:
+      label: Affected areas
+      options:
+        - label: Backend (`backend/`)
+        - label: Frontend overlay or patches (`web/`)
+        - label: Infrastructure (`infra/`, `scripts/`)
+        - label: Docs only

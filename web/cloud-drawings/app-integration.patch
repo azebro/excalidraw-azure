@@ -1,0 +1,134 @@
+--- a/excalidraw-app/App.tsx
++++ b/excalidraw-app/App.tsx
+@@ -134,6 +134,10 @@
+ import "./index.scss";
+ 
+ import { AppSidebar } from "./components/AppSidebar";
++import {
++  CloudDrawings,
++  CloudDrawingsTrigger,
++} from "./components/CloudDrawings";
+ 
+ import type { CollabAPI } from "./collab/Collab";
+ 
+@@ -815,20 +819,27 @@
+         autoFocus={true}
+         theme={editorTheme}
+         renderTopRightUI={(isMobile) => {
+-          if (isMobile || !collabAPI || isCollabDisabled) {
++          if (isMobile) {
+             return null;
+           }
+ 
+           return (
+             <div className="excalidraw-ui-top-right">
+-              {collabError.message && <CollabError collabError={collabError} />}
+-              <LiveCollaborationTrigger
+-                isCollaborating={isCollaborating}
+-                onSelect={() =>
+-                  setShareDialogState({ isOpen: true, type: "share" })
+-                }
+-                editorInterface={editorInterface}
+-              />
++              <CloudDrawingsTrigger />
++              {collabAPI && !isCollabDisabled && (
++                <>
++                  {collabError.message && (
++                    <CollabError collabError={collabError} />
++                  )}
++                  <LiveCollaborationTrigger
++                    isCollaborating={isCollaborating}
++                    onSelect={() =>
++                      setShareDialogState({ isOpen: true, type: "share" })
++                    }
++                    editorInterface={editorInterface}
++                  />
++                </>
++              )}
+             </div>
+           );
+         }}
+@@ -915,6 +926,13 @@
+         />
+ 
+         <AppSidebar />
++
++        {excalidrawAPI && (
++          <CloudDrawings
++            excalidrawAPI={excalidrawAPI}
++            isCollaborating={isCollaborating}
++          />
++        )}
+ 
+         {errorMessage && (
+           <ErrorDialog onClose={() => setErrorMessage("")}>
+--- a/excalidraw-app/components/AppMainMenu.tsx
++++ b/excalidraw-app/components/AppMainMenu.tsx
+@@ -10,6 +10,7 @@
+ import { LanguageList } from "../app-language/LanguageList";
+ import { isExcalidrawPlusSignedUser } from "../app_constants";
+ 
++import { CloudDrawingsMenuItem } from "./CloudDrawings";
+ import { saveDebugState } from "./DebugCanvas";
+ 
+ export const AppMainMenu: React.FC<{
+@@ -23,6 +24,7 @@
+   const { t } = useI18n();
+   return (
+     <MainMenu>
++      <CloudDrawingsMenuItem />
+       <MainMenu.DefaultItems.LoadScene />
+       <MainMenu.DefaultItems.SaveToActiveFile />
+       <MainMenu.DefaultItems.Export />
+--- a/packages/excalidraw/components/App.tsx
++++ b/packages/excalidraw/components/App.tsx
+@@ -11486,6 +11486,9 @@ class App extends React.Component<AppProps, AppState> {
+           });
+           return;
+         } catch (error: any) {
++          if (error.name === "AbortError") {
++            return;
++          }
+           if (error.name !== "EncodingError") {
+             throw new Error(t("alerts.couldNotLoadInvalidFile"));
+           }
+@@ -11592,6 +11595,10 @@ class App extends React.Component<AppProps, AppState> {
+           fileHandle,
+         );
+       } catch (error: any) {
++        if (error?.name === "AbortError") {
++          this.setState({ isLoading: false });
++          return;
++        }
+         const imageSceneDataError = error instanceof ImageSceneDataError;
+         if (
+           imageSceneDataError &&
+--- a/packages/excalidraw/data/blob.ts
++++ b/packages/excalidraw/data/blob.ts
+@@ -157,6 +157,17 @@ export const loadSceneOrLibraryFromBlob = async (
+       throw error;
+     }
+     if (isValidExcalidrawData(data)) {
++      // excalidraw-azure: lets My drawings save (or keep) unsaved edits before
++      // a scene file replaces the canvas; a listener can cancel the load.
++      const pending: Promise<boolean>[] = [];
++      window.dispatchEvent(
++        new CustomEvent("excalidraw-azure:scene-file-loaded", {
++          detail: { blob, waitUntil: (p: Promise<boolean>) => pending.push(p) },
++        }),
++      );
++      if (!(await Promise.all(pending)).every(Boolean)) {
++        throw new DOMException("Loading the file was cancelled", "AbortError");
++      }
+       return {
+         type: MIME_TYPES.excalidraw,
+         data: {
+@@ -186,7 +197,7 @@ export const loadSceneOrLibraryFromBlob = async (
+     }
+     throw new Error("Error: invalid file");
+   } catch (error: any) {
+-    if (error instanceof ImageSceneDataError) {
++    if (error instanceof ImageSceneDataError || error?.name === "AbortError") {
+       throw error;
+     }
+     throw new Error("Error: invalid file");

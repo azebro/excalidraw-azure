@@ -1,0 +1,151 @@
+# Deployment example and runbook
+
+This is a template runbook for deploying your own instance. All account
+identifiers, resource names, and hostnames below are placeholders — replace
+them with values from your own deployment.
+
+The Entra client secret belongs in gitignored `scripts/entra-app.local.json`,
+with a backup in a password manager. Local state and logs contain
+deployment identifiers; keep them private.
+
+## Select your environment
+
+| Item | Example placeholder / source |
+|---|---|
+| URL | `https://draw.example.com` |
+| Default hostname | `https://<app>.<environment>.<region>.azurecontainerapps.io` (printed by script 2; sign-in works here too) |
+| Subscription | `<subscription-id>` |
+| Tenant | `<tenant-id>` for the selected subscription |
+| Deploying account | `<deploying-account>` with subscription and app-registration permissions |
+| Region / resource group | UK South / `<resource-group>` |
+| Name suffix | `<generated-suffix>` from your deployment state |
+
+### Resource inventory template
+
+Record actual values privately after deployment, not in this example.
+
+| Resource | Placeholder | Expected configuration |
+|---|---|---|
+| Container App | `<container-app>` | min 0 / max 1 replica |
+| Container Apps Environment | `<container-apps-environment>` | Consumption |
+| Managed certificate | `<managed-certificate>` | Subject matches your custom domain; ACA-managed DigiCert certificate |
+| Container Registry | `<registry-name>` | Basic, admin user off |
+| Storage account | `<storage-account>` | Blob container `excalidraw`; shared keys off; versioning + 30-day soft delete; lock `protect-drawings` (CanNotDelete) |
+| Managed identity | `<managed-identity>` | `AcrPull` on the registry + `Storage Blob Data Contributor` on the `excalidraw` container only |
+| Log Analytics | `<log-analytics-workspace>` | 30-day retention |
+
+Images use `<registry-name>.azurecr.io/excalidraw-web:<build-tag>` and
+`<registry-name>.azurecr.io/excalidraw-backend:<build-tag>`. A build tag
+contains the UTC build time and git commit. ACR build logs are saved in
+`scripts/logs/` (gitignored).
+
+### Entra ID
+
+| Item | Placeholder / requirement |
+|---|---|
+| App registration (client) ID | `<client-id>` from script 1 |
+| Service principal (enterprise app) | `<service-principal-id>`; assignment required |
+| Redirect URIs | `https://draw.example.com/.auth/login/aad/callback` (replace domain) and `https://<app>.<environment>.<region>.azurecontainerapps.io/.auth/login/aad/callback` |
+| Client secret expiry | Read from your private `entra-app.local.json`; rotate before expiry (README → Operations) |
+
+### DNS (example zone `example.com`)
+
+| Type | Name | Value |
+|---|---|---|
+| CNAME | `draw` | `<app>.<environment>.<region>.azurecontainerapps.io` (actual value printed by script 2) |
+| TXT | `asuid.draw` | `<custom-domain-verification-id>` (actual value printed by script 2) |
+
+Use your DNS provider to create the records for your selected hostname.
+If the zone has CAA records, allow `0 issue "digicert.com"` or certificate
+issuance/renewal can fail. Keep the CNAME in place: managed certificate
+renewal revalidates through it.
+
+## Deployment procedure
+
+From a PowerShell terminal, select your own values:
+
+```powershell
+$subscriptionId = '<subscription-id>'
+$customDomain = 'draw.example.com' # replace with a hostname you control
+az login --tenant <tenant-id>
+az account set --subscription $subscriptionId
+cd scripts
+./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+# Add the CNAME and TXT records printed by script 2 at your DNS provider.
+./3-configure-custom-domain.ps1
+```
+
+Alternatively, run
+`./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`
+from `scripts/`; it pauses for DNS setup. Script 1 and `deploy-all.ps1`
+require explicit subscription and domain values even on reruns. Script 2
+can restore these values from saved state for ordinary reruns, such as
+`./2-deploy-infra.ps1 -SkipBuild`; a fresh deployment (including
+`-NewDeployment`) needs explicit values.
+
+Script 1 registers the Entra app, requires assignment and assigns the
+deploying user. Script 2 deploys the Bicep foundation, builds the images
+with `az acr build`, deploys the app and runs the health gate. Script 3
+waits for DNS and certificate issuance, binds the certificate and checks
+TLS. See [README](../README.md#deploy) for prerequisites and operations.
+
+## Historical deployment lessons
+
+These describe previously encountered mechanisms and fixes, not current
+verification of any example environment.
+
+- **Initial script failures:** early deployment runs exposed four script
+  bugs (design review round 3, #1–4). They were fixed and the deployment
+  rerun with `-SkipBuild`, reusing the already-built images.
+- **Certificate issuance race:** `az containerapp hostname bind` stopped
+  waiting before DigiCert issued the managed certificate. The hostname
+  stayed `Disabled`, causing `ERR_CONNECTION_RESET` in browsers. Waiting
+  for the certificate to become `Succeeded` and explicitly binding with
+  `--certificate` fixed it (design review round 3, #5). Script 3 now waits
+  and binds automatically; it can be rerun after a timeout.
+- **Custom domain removed on redeploy:** when `infra/app.bicep` omitted
+  the custom domain from ingress, a deployment removed the binding even
+  though DNS and the managed certificate remained intact. Rerunning
+  `./3-configure-custom-domain.ps1 -Force` restored the existing binding.
+  The fix (design review round 6) declares the binding in Bicep; script 2
+  resolves it from the live app before deploying, then checks the binding
+  and TLS and exits non-zero on failure. Historical probes during a
+  `-SkipBuild` redeploy found no interruption during the update; earlier
+  cold-start timeouts after scale-to-zero were distinct from binding loss.
+- **Health and authentication:** a healthy revision and successful Blob
+  probes do not replace interactive sign-in, sharing and collaboration
+  tests. Easy Auth can return a 200 login interstitial to browser-like
+  requests; checking only the HTTP status can misclassify that response.
+
+> Script 3 is needed for the **first** domain binding (it requests the
+> managed certificate). Afterwards, script 2 preserves the existing binding
+> on redeploy and fails if the domain or TLS is broken.
+
+## Verification checklist (not yet run for your environment)
+
+| Check | How to verify |
+|---|---|
+| TLS on custom domain | Certificate valid for your hostname; binding `SniEnabled` |
+| Easy Auth enforced on `/` and `/api/v2/*` | Unauthenticated requests are blocked or redirected to sign-in, not served application data |
+| Backend → Blob via managed identity | Healthy revision and successful storage health probes |
+| Storage hardening | No shared keys or anonymous access; versioning, soft delete and lock enabled |
+| Least-privilege identity | Registry pull role and container-scoped Blob role |
+| Scale to zero | Observe 0 replicas after idle; allow for a cold start |
+| Interactive Entra sign-in | Sign in and confirm the editor opens |
+| Live collaboration | Share → Live collaboration; join from a second signed-in private window and edit both ways |
+| Export-to-link | Close tabs, reopen the link and confirm the drawing loads; check blobs in `excalidraw` |
+| My drawings and workspaces | Save, autosave, open elsewhere; create workspace, New drawing here, move (including drag), delete |
+
+### Quick health check
+
+Use actual resource names from your deployment:
+
+```powershell
+$resourceGroup = '<resource-group>'
+$appName = '<container-app>'
+$customDomain = 'draw.example.com' # replace with your deployed hostname
+az containerapp hostname list -g $resourceGroup -n $appName -o table # expect SniEnabled
+az containerapp revision list -g $resourceGroup -n $appName --query "[].{rev:name,health:properties.healthState,replicas:properties.replicas}" -o table
+curl.exe -sS -o NUL -w "%{http_code}`n" "https://$customDomain/api/v2/" # unauthenticated CLI request: expect 401
+```

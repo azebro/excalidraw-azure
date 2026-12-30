@@ -1,0 +1,210 @@
+# Design reviews
+
+Independent "rubber duck" reviews, one round per change (see AGENTS.md). Each status
+reflects the current repo.
+
+## Round 2 — Blob Storage implementation
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | The PWA service worker could serve the cached app shell without a sign-in round trip, and intercept `/.auth/login` / `/.auth/logout` | ✅ `registerSW()` removed at build time and `/sw.js` replaced with a self-unregistering worker. E2E asserts 0 registrations with service workers allowed. |
+| 2 | High | 50 MiB bodies buffered in a 0.5 GiB backend with up to 50 concurrent requests → OOM | ✅ Per-route limits (scenes/rooms 20 MiB, files 5 MiB), a global upload budget (503 + `Retry-After`), streamed downloads, backend raised to 1 GiB. Unit tests cover the 413/503 paths. |
+| 3 | High | Re-runs of script 2 only restored the suffix, so RG, location and domain could drift; `-SkipBuild` trusted an unverified tag | ✅ All identity settings persisted. Explicit conflicting values are rejected unless `-NewDeployment` is used. The Entra domain is checked. `-SkipBuild` verifies both image tags exist in ACR. |
+| 4 | Medium | Log Analytics shared key passed as a plain module output (visible in deployment history) | ✅ `@secure()` output |
+| 5 | Medium | A transient RBAC/storage failure crashed startup; no probes, so "Deployment complete" could be printed for a broken revision | ✅ Init retries with backoff. Backend startup/readiness probes check Blob access. Script 2 has a health gate (Easy Auth 302/401 and revision `Healthy`, otherwise non-zero exit). |
+| 6 | Medium | No bounds on authenticated users: room-ID length, rooms per socket, quotas | ✅ Partly: room-ID validation (≤128 chars) and ≤16 rooms per socket. 📝 Per-user quotas and rate limits accepted as out of scope for personal use. |
+| 7 | Medium | nginx's 413 HTML page made the frontend's JSON "too big" contract unreachable | ✅ nginx limit (64 MiB) set above the backend limits, so the backend's JSON 413 is what's returned |
+| 8 | Low | Security headers lost through `add_header` inheritance | ✅ Repeated in each location |
+
+Confirmed correct by that review: ACR identity pull config, container-scoped
+role assignment via an `existing` chain, lock scope, the lifecycle
+`version.delete` schema, and the module dependency ordering.
+
+## Round 1 — initial Postgres scaffold
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Postgres password not URI-encoded | ⛔ Moot (Postgres removed) |
+| 2 | Critical | Easy Auth drops the URL fragment on login → share/room links break | ✅ `preserveUrlFragmentsForLogins: true` |
+| 3 | High | `maxReplicas: 2` splits Socket.IO rooms | ✅ `maxReplicas: 1` |
+| 4 | High | ID-token issuance not enabled | ✅ `--enable-id-token-issuance true` |
+| 5 | High | Entra app created in whichever tenant `az` pointed at | ✅ Script 1 sets and asserts the subscription and tenant |
+| 6 | High | "Stored online" only covers share links, rooms and images | ✅ **My drawings** adds a per-user cloud library with autosave (see [architecture](architecture.md#my-drawings-per-user-cloud-library)) |
+| 7 | High | `kiliandeca/*` images from 2021/22 (Node 16 EOL), `:latest` tags | ✅ Replaced: maintained kitsteam frontend at a pinned commit + our own Node 24 backend, built with lockfiles |
+| 8 | Medium | `STORAGE_TTL` ignored | ⛔ Moot (no Keyv). Retention is now versioning, soft delete and lifecycle. |
+| 9 | Medium | Fuzzy app lookup, redirect URIs replaced, existing secret destroyed | ✅ appId persisted, exact filter, URIs merged, `--append` secret |
+| 10 | Medium | Re-running created duplicate stacks | ✅ State persisted (see round 2 #3) |
+| 11 | Medium | Any tenant user could sign in | ✅ Assignment required + explicit user assignment |
+| 12 | Medium | Postgres open to all Azure IPs | ⛔ Moot. Storage is Entra-RBAC-only (shared keys disabled). |
+| 13 | Medium | `az` failures didn't stop the scripts | ✅ `Invoke-Az` checks `$LASTEXITCODE` |
+| 14 | Medium | Secrets on the command line / in plaintext | ✅ Temp params file and user-only ACLs. The only secret left is the Entra client secret. |
+| 15 | Low | `.gitignore` too broad | ✅ |
+| 16 | Low | README suggested an auth bypass for `/socket.io` | ✅ Removed |
+
+## Open / accepted
+
+- Base images (`node:22-bookworm`, `node:24-alpine`,
+  `nginx-unprivileged:1.27-alpine`) use version tags rather than digests.
+  Pin by digest and add Renovate/Dependabot when moving to CI.
+- No per-user quotas or rate limits; single LRS region; public storage
+  endpoint (RBAC-gated) because ACA Consumption has no VNet here.
+
+## Round 3 — first real deployment (2026-10-20)
+
+Deployed to the owner's subscription in UK South. These
+issues only showed up against real Azure, and all are fixed in the scripts:
+
+| # | Issue | Fix |
+|---|---|---|
+| 1 | `Set-Acl` failed when rewriting an already-protected state file (`SeSecurityPrivilege`) | `Write-LocalJson` uses `icacls` (DACL only) |
+| 2 | `az acr build` crashed client-side while streaming logs when output was redirected: Python cp1252 can't encode Vite's check mark, and `az.cmd` runs Python with `-I`, so `PYTHONIOENCODING` is ignored. The remote build had actually succeeded. | `Invoke-AcrBuild` queues with `--no-wait`, parses the run ID from stderr, polls status, and downloads the full log via the run's log SAS URL to `scripts/logs/` |
+| 3 | The health gate expected 302/401, but with `preserveUrlFragmentsForLogins` Easy Auth answers browser-like clients with a **200 login interstitial** (it stores `#fragment` in a cookie, then redirects to Entra). Non-browser clients get 401. | The gate treats 302/401/403 or the interstitial as protected, and fails loudly if real content is served unauthenticated |
+| 4 | Login from the default `*.azurecontainerapps.io` hostname would fail: the redirect URI wasn't registered (only the custom domain was) | Script 2 merges `https://<default-fqdn>/.auth/login/aad/callback` into the app registration |
+| 5 | `az containerapp hostname bind` (managed cert) stopped waiting before DigiCert issued the certificate. The hostname stayed `Disabled`, so the custom domain returned `ERR_CONNECTION_RESET` even after the certificate reached `Succeeded`. | Script 3 polls the managed certificate (default 45 min timeout, resumable), binds it explicitly with `--certificate` (SNI), then verifies the TLS handshake. It skips all of this if the hostname is already `SniEnabled`. |
+
+Verified live:
+- Revision Healthy, with backend probes hitting Blob via the managed identity.
+- Every path returns 401 or the login interstitial without a session.
+- Storage: shared keys off, versioning, soft delete and lock in place.
+- The managed identity has exactly two role assignments (container-scoped Blob, `AcrPull`).
+- ACR admin user and anonymous pull are off.
+- The app runs as min 0 / max 1 replica, and scaled to 0 about 6 minutes after the last request.
+- The custom domain: DigiCert certificate bound with SNI, valid TLS, Easy Auth enforced.
+
+Deployment runbook: [deployment.md](deployment.md).
+
+## Round 4 — My drawings (2026-10-20)
+
+This round was run **after** the first My drawings revision was deployed,
+because no review was done beforehand.
+[AGENTS.md](../AGENTS.md) now requires one before any deploy or commit.
+It reviewed the first deployed My drawings commit.
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Two tabs in the same browser share the stored ETag (`localStorage`), so a stale tab can adopt the other tab's ETag and overwrite its saves without getting a 412 | ✅ Fixed: each tab saves with its own ETag; another tab's record is adopted only when this tab's canvas matches what that tab saved (or only the name changed) |
+| 2 | High | **New blank drawing** cancels a pending autosave and resets the canvas, so recent edits can be lost | ✅ Fixed: pending edits are saved first, and anything that can't be saved needs confirmation |
+| 3 | High | Opening another drawing while autosave is blocked (conflict or signed out) replaces the canvas without saving or warning | ✅ Fixed: Open and New blank save first and ask before discarding unsaved edits |
+| 4 | High | Load-from-file is detected only when no element IDs overlap; a backup of the same drawing keeps its IDs and gets autosaved over the linked drawing | ✅ Fixed: an upstream hook in `loadSceneOrLibraryFromBlob` runs before any scene file replaces the canvas; it saves or asks, and can cancel the load |
+| 5 | Medium | Rename (PATCH) is unconditional and can race an in-flight autosave, restoring a stale name or ETag and causing a false conflict | ✅ Fixed: rename sends `If-Match` and waits for, then blocks, autosave of the same drawing |
+| 6 | Medium | Any fetch failure while `navigator.onLine` is treated as signed out, which blocks autosave with no retry | ✅ Fixed: only 401 means signed out; network and server errors retry every 15 s and on `online` |
+| 7 | Medium | The upload budget bounds raw bytes, not peak memory: buffer, string and parsed JSON for several 32 MiB drawings at once could pressure the 1 GiB backend | ✅ Mitigated: received bytes stay reserved until the handler returns (also when the client disconnects), so concurrent large saves get 503 sooner |
+| 8 | Medium | No per-user drawing count or size quota; the list isn't paginated | 📝 Accepted for personal or small-team use (as in round 2 #6); revisit if users are added |
+
+Confirmed correct:
+- `DEV_USER_ID` is not set in Bicep, and the backend is reachable only via localhost.
+- User IDs and drawing IDs are validated, and blobs are scoped to `users/<oid>/drawings/<id>`.
+- Conditional PUT maps 412 and 404 to conflict or not-found, so a deleted drawing is never recreated.
+- Empty canvases are never saved, and share or room links detach the drawing.
+- `redirect: "manual"` handles Easy Auth session expiry.
+- Body limits sit below nginx's 64 MiB, and the Dockerfile patch step fails closed.
+
+### Round 4 follow-up reviews
+
+Each set of fixes was reviewed again before deploying.
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 4.1 | High | The file-load event was not awaited, so a scene file could replace the canvas before pending edits were saved | ✅ Fixed: the hook passes `waitUntil`; the load waits, and a cancelled confirm aborts it with `AbortError` (no error dialog) |
+| 4.2 | High | The upload budget was released on the response `close` event, which also fires when the client disconnects mid-write | ✅ Fixed: bytes are released in a `finally` around the route handler |
+| 4.3 | Medium | Rename waited for at most five in-flight saves before taking the save lock | ✅ Fixed: it waits until no save is in flight |
+| 4.4 | High | Following a share or room link detached immediately and dropped pending autosave edits | ✅ Fixed: the canvas is snapshotted on `hashchange` and saved in the background with the newest ETag; a toast reports edits that couldn't be saved |
+| 4.5 | Medium | That background save ignored the ETag change from an in-flight rename | ✅ Fixed: renames also update the latest-saved record |
+| 4.6 | Low | E2E step 15 uses an invalid share link, so it doesn't prove the incoming shared scene is never written to the drawing | 📝 Accepted: the snapshot is taken synchronously before upstream loads anything; a valid share-link fixture would need the share backend in the E2E |
+
+## Round 5a — Workspaces plan (2026-10-21)
+
+The plan was reviewed before implementation. The review agreed with keeping
+drawing-to-workspace assignments in a per-user `workspaces.json` index
+rather than in drawing blob metadata: `Set Blob Metadata` changes the
+blob's ETag and `Last-Modified`, which would cause false autosave conflicts
+and reorder the list. Existing PUT and PATCH writes also replace metadata
+rather than merge it.
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | A destructive workspace delete could also delete drawings that were moved to Personal (or unassigned) while it ran | ✅ A persisted `deleteMode` freezes membership: moves in or out, create-in, rename and unassign get `409`; only a same-mode retry resumes |
+| 2 | High | "New drawing here" was unreachable for an empty (hidden) workspace | ✅ Also offered on every workspace in **Manage workspaces** |
+| 3 | Medium | Create-in-workspace could leave a drawing in Personal; a move racing a drawing delete could report success | ✅ The new blob is deleted on any assignment failure (a process crash in between is 📝 accepted). A drawing delete prunes its assignment under the same per-user lock, so a racing move can't leave a stale assignment; moves also prune assignments of drawings that no longer exist |
+| 4 | Medium | A combined rename + move PATCH can partially succeed and lose the new ETag | ✅ PATCH stays rename-only (`workspaceId` → `400`); moves use their own routes |
+| 5 | Medium | Five immediate CAS retries can't absorb a burst of concurrent writers | ✅ Per-user in-process mutex (single replica) plus jittered CAS retries |
+| 6 | Medium | 100 IDs of 128 chars don't fit the 8 KiB meta body limit | ✅ Bulk move is capped at 50 IDs, with a boundary test |
+| 7 | Medium | The editor location could go stale across tabs and after delete-unassign | ✅ Workspace revision key in localStorage for other tabs; unassign clears the active `workspaceId` |
+| 8 | Medium | E2E didn't cover several acceptance criteria | ✅ Covered in `e2e/drawings.mjs` (order, hidden empty groups, expand state, partial failure, autosave after move, cleanup) |
+| 9 | Low | `/me/drawings/move` collides with the `/me/drawings/:id` route | ✅ Bulk route is `POST /me/drawing-moves` |
+
+## Round 5b — Workspaces code review (2026-10-21)
+
+The full diff was reviewed after backend unit tests, the Azurite
+integration, the web build (tsc, eslint, prettier) and the browser E2E all
+passed. No Critical or High findings: user isolation, per-user blob
+scoping, the CAS retry loop, the frozen membership during destructive
+deletes, and unchanged drawing ETags on move were confirmed.
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Medium | A drawing delete ran outside the per-user lock, so a concurrent move could report a just-deleted drawing as moved | ✅ Fixed: the delete and its assignment prune both run under the user's lock. A gated unit test pauses a move and checks that the delete waits |
+| 2 | Medium | If loading the workspaces failed, every drawing showed under Personal, and "Move to Personal" could make that real | ✅ Fixed: the last loaded list is kept; with none, the list shows a retry state instead of grouping, and bulk move is hidden |
+| 3 | Medium | An active drawing deleted by a partly failed workspace delete (or in another browser) left a stale link | ✅ Fixed: every drawing-list refresh detaches (with a toast) when the linked drawing is gone |
+| 4 | Medium | An assignment failure on create-in-workspace returned `500`, and a failed compensating delete was silent | ✅ Fixed: `503` + `Retry-After`; the compensating delete is retried and logged if it still fails (tested) |
+| 5 | Low | `DELETE` of a missing workspace returns `404`, not `204` | 📝 Accepted: consistent with `DELETE /me/drawings/<id>`; the client treats `404` as done, so retrying after a lost response succeeds, and other users' IDs get the same `404` |
+
+### Round 5b follow-up review
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 5b.1 | Medium | An older drawing-list response (e.g. the one sent on page load) could undo a move of the open drawing made while it was in flight | ✅ Fixed: reconciliation only applies if the link's ID **and** workspace are unchanged since the request started. A new E2E step holds the page-load list, moves the drawing, then releases the stale response; it fails on the previous build and passes now |
+
+## Round 6 — Keep the custom domain across redeploys (2026-10-21)
+
+The 2026-10-21 deployment showed that `infra/app.bicep` didn't declare
+`ingress.customDomains`, so every run of `2-deploy-infra.ps1` unbound
+the custom domain (replace-on-PUT) until script 3 was rerun. The fix
+declares the binding in `app.bicep`; `2-deploy-infra.ps1` resolves it from
+the live app (authoritative) or an issued managed certificate, and verifies
+the domain after deploying.
+
+Design review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | "No certificate found" is not a safe signal for a first deployment; a lookup glitch would unbind the domain again | ✅ The live binding is authoritative; certificates only restore a dropped binding; ambiguous state or any `az` failure aborts before deploying |
+| 2 | High | Only warning after deployment would report a broken domain as success | ✅ Binding + certificate ID + real TLS handshake are checked; failure exits 1 with the script 3 recovery command |
+| 3 | Medium | Declaring one domain silently removes any other | ✅ Single-domain invariant enforced (throws) |
+| 4 | Medium | Before/after checks can't detect a transient outage during the deployment | ✅ Validated with a 2-second TLS probe running throughout the verification deploy |
+| 5 | Medium | `az bicep build` doesn't validate the script branches | ✅ All 10 resolver branches tested offline; a live read-only run resolved the real binding |
+| 6 | Low | Environment name derived from naming convention | ✅ Taken from the foundation's `environmentId` output |
+
+Code review:
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Empty or `null` output from an `az` call that exits 0 still read as "no domain" | ✅ Raw output validated: app lookup must be JSON (null only = app missing), certificate list must be a JSON array |
+| 2 | Medium | A `Disabled` (certificate pending) binding wasn't verified after deploying, and could overwrite a concurrent script 3 binding unnoticed | ✅ Hostname presence is checked; if its certificate was issued meanwhile but it isn't SNI-bound, the deploy fails with the recovery command |
+| 3 | Medium | Review not yet recorded | ✅ This round |
+| 4 | Low | `deployment.md` still says every redeploy drops the domain | ✅ Updated after the verification deploy |
+
+## Round 7 — Open-source release preparation (2026-12-30)
+
+Prepared the repository for public open-source release under the MIT
+License (`azebro/excalidraw-azure`), verifying placeholder hygiene,
+licensing, third-party attribution, security reporting, and clean public
+dependency resolution.
+
+Decision review (before changes):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Medium | Third-party MIT attribution should cover all upstream Excalidraw and kitsteam repositories referenced by the relay and frontend patch | ✅ Verified upstream licenses (MIT, `Copyright (c) 2020 Excalidraw`) and documented in `THIRD_PARTY_NOTICES.md` |
+| 2 | Low | Repository links and example runbook phrasing needed aligning for public release | ✅ Updated `README.md`, `docs/deployment.md`, `docs/requirements.md`, and `.github/ISSUE_TEMPLATE/feature_request.yml`, and added `SECURITY.md` |
+
+Code review (before publishing):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Initial commit metadata must use the GitHub noreply address and `main` default branch | ✅ Configured repo-local Git identity (`1090464+azebro@users.noreply.github.com`), initialized `main`, and verified with `git log -1 --format=fuller` |
+| 2 | High | `.azurite/` was missing from `.gitignore`, and seeding must copy only tracked/intended files | ✅ Added `.azurite/` to `.gitignore`; seeded strictly from the explicit tracked-file manifest and verified `git ls-files` |
+| 3 | Medium | Review log should stay focused on public-facing technical readiness and record the code review | ✅ Updated this round |
+| 4 | Medium | `backend/package-lock.json` contained legacy `sha1-` integrity hashes | ✅ Regenerated cleanly against `https://registry.npmjs.org` (0 `sha1-` hashes) and verified `npm ci` + all 30 backend unit tests |
+| 5 | Medium | `SECURITY.md` points to GitHub Private Vulnerability Reporting, which is off by default on new repos | ✅ Enabled Private Vulnerability Reporting on `azebro/excalidraw-azure` at creation time |
+| 6 | Low | `docs/architecture.md` referenced the design review for GHCR cost trade-offs instead of Future work | ✅ Updated `docs/architecture.md` to link to `#future-work` |

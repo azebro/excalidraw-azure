@@ -1,0 +1,23 @@
+# Secrets / local-only output - never commit
+scripts/*.local.json
+scripts/logs/
+infra/*.local.json
+*.local.json
+.env
+.env.*
+
+# Azure / Bicep build artifacts & local emulators
+*.json.bak
+*.compiled.json
+infra/out/
+.azurite/
+
+# Node
+node_modules/
+e2e/*.png
+
+# OS / editor noise
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
