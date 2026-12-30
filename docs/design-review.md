@@ -287,3 +287,43 @@ Live-CI follow-up (PR #13, run `52832699347`):
 |---|---|---|---|
 | 1 | High | `return ,$values` in `scripts/common.ps1` wrapped empty arrays so `@(ConvertFrom-DigOutput ...)` / `@(Resolve-DnsRecord ...)` reported `.Count -eq 1` | ✅ Fixed: removed unary `,` returns across `ConvertFrom-DigOutput`, `ConvertFrom-NslookupOutput`, and `Resolve-DnsRecord`; wrapped multi-item expectations with `@(...)` in `scripts/test-scripts.ps1` |
 | 2 | High | Excalidraw pauses `localStorage` saves (`LocalData.pauseSave("collaboration")`) during live collab, so `e2e/e2e.mjs` timed out waiting on `localStorage` even though `e2e-fail-B.png` showed the synced shape rendered; `Escape` also left the collab modal open on `A` | ✅ Fixed: granted clipboard permissions and added `countCollabElements` / `waitForCollabElements` via Excalidraw's clipboard serializer, and dismissed `.Modal__background` reliably after reading `roomLink` |
+
+## Round 10 — GHCR prebuilt images and optional zero-ACR deployment (2026-12-30)
+
+Implemented GitHub Issue #3: conditional ACR provisioning (`deployRegistry` in
+`infra/main.bicep`, isolated `infra/modules/acrPullRole.bicep`, empty
+`registries: []` in `infra/app.bicep`), `.github/workflows/release.yml`
+(reusing `ci.yml` via `workflow_call`, signed SLSA provenance via
+`actions/attest-build-provenance`), and safe `Resolve-ImageDeploymentConfig`
+mode handling in `scripts/common.ps1`, `scripts/2-deploy-infra.ps1`, and
+`scripts/deploy-all.ps1`.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Single `-ImageTag sha256:...` cannot apply to two distinct images (`excalidraw-web` and `excalidraw-backend`) | ✅ Fixed: `-ImageTag` is tag-only; digest pinning uses explicit paired `-WebImageDigest` and `-BackendImageDigest` |
+| 2 | High | Up-front `Save-State @{}` before Stage 1 would misclassify a failed first prebuilt deploy as legacy `'acr'` | ✅ Fixed: persists `imageSource` (and `prebuiltImagePrefix`) up-front; persists `imageTag`/digests only after Stage 3 succeeds |
+| 3 | High | Reruns on an existing `'prebuilt'` stack without `-UsePrebuiltImages` must inherit `'prebuilt'`, not error as a mode switch | ✅ Fixed: inherits saved mode unless `-UsePrebuiltImages` is explicitly bound with a conflicting value; also checks `-SkipBuild` against prefix/digest changes |
+| 4 | High | PowerShell `[bool]` passed to `az --parameters deployRegistry=$bool` serializes as capitalized `True`/`False` | ✅ Fixed: passes explicit lowercase `'true'` / `'false'` |
+| 5 | High | `docker/metadata-action` defaults to publishing `:latest`, `type=sha` is 7 chars, and unconstrained `release_tag` risks spoofing/injection | ✅ Fixed: replaced with explicit validated tag generation in `validate-ref` (semver tag + `sha-<12char>`, NO `:latest`), restricted `workflow_dispatch` to `refs/heads/main`, added non-cancelling `concurrency` |
+| 6 | High | Newly published GHCR packages under personal accounts default to private, causing anonymous ACA pulls to fail with 401 | ✅ Documented one-time Public visibility switch in `docs/deployment.md` and added `--type system` logs to script 2's failure hint |
+| 7 | Medium | PowerShell `-match` is case-insensitive; prefix/digest regexes need `-cmatch` and stricter OCI path checks | ✅ Fixed: uses `-cmatch` / `-cnotmatch` / `-cne` with strict lowercase DNS+OCI path regex |
+| 8 | Medium | Duplicating `ci.yml` into one sequential `verify` job risks timeouts and drift | ✅ Fixed: added `workflow_call:` to `ci.yml` and reused it from `release.yml` |
+| 9 | Medium | BuildKit unsigned provenance adds `unknown/unknown` index manifest; `attest-build-provenance` defaults to `push-to-registry: false` | ✅ Fixed: `provenance: false` / `sbom: false` on Buildx pushes, `push-to-registry: true` on attestations, documented `gh attestation verify` |
+| 10 | Medium | Bicep `BCP318` warnings on conditional module outputs and offline ARM assertions | ✅ Fixed: uses `!` null-forgiving operator, fails CI on any Bicep stderr warning, builds `acrPullRole.bicep`, and asserts ARM JSON conditions + `AcrPull` GUID parity |
+| 11 | Medium | `deploy-all.ps1` should forward `-UsePrebuiltImages` via `$PSBoundParameters` and fail fast before mutating Entra ID | ✅ Fixed: validates via `Resolve-ImageDeploymentConfig` before script 1 and forwards all image flags when bound |
+| 12 | Low | Script 2 summary printed `$loginServer/excalidraw-{web,backend}:$tag` | ✅ Fixed: prints resolved `$webImage` and `$backendImage` |
+| 13 | Low | Verify new Action SHA pins are dereferenced commit SHAs | ✅ Verified via GitHub API tag dereference (`docker/login-action`, `actions/attest-build-provenance`) |
+| 14 | Low | Centralize default `-PrebuiltImagePrefix` (`ghcr.io/azebro`) | ✅ Fixed in `scripts/common.ps1` |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Medium | `-SkipBuild` allowed switching between tag mode and digest mode on an existing prebuilt stack | ✅ Fixed in `scripts/common.ps1` and covered in `scripts/test-scripts.ps1` |
+| 2 | Medium | Empty `-ImageTag ""` fell through into the digest branch with a misleading error | ✅ Fixed: rejects empty/whitespace `-ImageTag` before digest handling |
+| 3 | Medium | `prebuiltImagePrefix` was written up-front even on upgrades (typo'd upgrade could pair new prefix with old tag) | ✅ Fixed: only seeded up-front on first prebuilt deploy; always written in Stage 3 |
+| 4 | Medium | `ci.yml` `cancel-in-progress` cancelled tag-triggered `verify` runs when invoked via `workflow_call` from `release.yml` | ✅ Fixed: added `&& !startsWith(github.ref, 'refs/tags/')` |
+| 5 | Medium | `BoundParams` used `[hashtable]` instead of `[System.Collections.IDictionary]`; missing `PSBoundParameters` wrapper and digest/empty-tag tests | ✅ Fixed in `scripts/common.ps1` and `scripts/test-scripts.ps1` |
+| 6 | Low | Use `\z` (not `$`) in prefix/tag/digest regexes, `-cin` for `imageSource`, hint paired digests if `sha256:` passed to `-ImageTag`, tighten semver regex, attest backend immediately after push, assert conditional `main.bicep` outputs, and align docs (`README.md`, `docs/deployment.md`) | ✅ Fixed |

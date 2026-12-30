@@ -325,3 +325,176 @@ function Test-DomainTls {
     }
     return $false
 }
+
+$script:DefaultPrebuiltImagePrefix = 'ghcr.io/azebro'
+
+function Resolve-ImageDeploymentConfig {
+    <#
+    .SYNOPSIS
+      Resolves ACR vs prebuilt GHCR image deployment settings safely.
+    .DESCRIPTION
+      Preserves backward compatibility for legacy deploy-output.local.json
+      files without imageSource (treated as 'acr'). Rejects switching modes
+      on an existing deployment (unless -NewDeployment cleared SavedState),
+      rejects unpinned ':latest', and supports either a shared -ImageTag or
+      explicit paired -WebImageDigest + -BackendImageDigest.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [switch]$UsePrebuiltImages,
+        [string]$ImageTag = '',
+        [string]$WebImageDigest = '',
+        [string]$BackendImageDigest = '',
+        [string]$PrebuiltImagePrefix = $script:DefaultPrebuiltImagePrefix,
+        [switch]$LocalDocker,
+        [switch]$SkipBuild,
+        [AllowNull()]$SavedState = $null,
+        [System.Collections.IDictionary]$BoundParams = @{}
+    )
+
+    $savedMode = $null
+    if ($SavedState) {
+        $rawSource = $SavedState.imageSource
+        if ([string]::IsNullOrWhiteSpace($rawSource)) {
+            $savedMode = 'acr'
+        } elseif ($rawSource -cin 'acr', 'prebuilt') {
+            $savedMode = $rawSource
+        } else {
+            throw "Unknown imageSource '$rawSource' in deploy-output.local.json. Expected 'acr' or 'prebuilt'."
+        }
+    }
+
+    if ($savedMode) {
+        if ($BoundParams.ContainsKey('UsePrebuiltImages')) {
+            $requestedMode = if ($UsePrebuiltImages) { 'prebuilt' } else { 'acr' }
+            if ($requestedMode -ne $savedMode) {
+                throw "Requested image mode '$requestedMode' differs from existing deployment mode '$savedMode'. Use -NewDeployment for a separate stack, or move deploy-output.local.json aside deliberately."
+            }
+        }
+        $mode = $savedMode
+    } else {
+        $mode = if ($UsePrebuiltImages) { 'prebuilt' } else { 'acr' }
+    }
+
+    if ($mode -eq 'acr') {
+        foreach ($p in 'ImageTag', 'WebImageDigest', 'BackendImageDigest', 'PrebuiltImagePrefix') {
+            if ($BoundParams.ContainsKey($p)) {
+                throw "-$p is only valid with prebuilt GHCR images (-UsePrebuiltImages)."
+            }
+        }
+        return @{
+            imageSource         = 'acr'
+            deployRegistry      = $true
+            prebuiltImagePrefix = ''
+            imageTag            = ''
+            webImageDigest      = ''
+            backendImageDigest  = ''
+            webImage            = ''
+            backendImage        = ''
+        }
+    }
+
+    if ($LocalDocker) {
+        throw "-LocalDocker cannot be used with prebuilt GHCR images (-UsePrebuiltImages)."
+    }
+
+    # Resolve registry prefix (lowercase DNS host + OCI path segments).
+    $savedPrefix = if ($SavedState -and $SavedState.prebuiltImagePrefix) { "$($SavedState.prebuiltImagePrefix)" } else { '' }
+    if ($BoundParams.ContainsKey('PrebuiltImagePrefix')) {
+        if ([string]::IsNullOrWhiteSpace($PrebuiltImagePrefix)) {
+            throw "-PrebuiltImagePrefix cannot be empty."
+        }
+        if ($SkipBuild -and $savedPrefix -and $PrebuiltImagePrefix -cne $savedPrefix) {
+            throw "-SkipBuild requested with -PrebuiltImagePrefix '$PrebuiltImagePrefix', which differs from saved prefix '$savedPrefix'."
+        }
+        $prefix = $PrebuiltImagePrefix
+    } elseif ($savedPrefix) {
+        $prefix = $savedPrefix
+    } else {
+        $prefix = $script:DefaultPrebuiltImagePrefix
+    }
+
+    $prefixRe = '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+\z'
+    if ($prefix -cnotmatch $prefixRe) {
+        throw "Invalid -PrebuiltImagePrefix '$prefix'. Expected a lowercase registry path like 'ghcr.io/azebro'."
+    }
+
+    $hasTag = $BoundParams.ContainsKey('ImageTag')
+    $hasWebDigest = $BoundParams.ContainsKey('WebImageDigest')
+    $hasBackendDigest = $BoundParams.ContainsKey('BackendImageDigest')
+    $hasAnyDigest = $hasWebDigest -or $hasBackendDigest
+
+    if ($hasTag -and $hasAnyDigest) {
+        throw "Specify either -ImageTag or paired -WebImageDigest/-BackendImageDigest, not both."
+    }
+    if ($hasAnyDigest -and (-not $hasWebDigest -or -not $hasBackendDigest -or [string]::IsNullOrWhiteSpace($WebImageDigest) -or [string]::IsNullOrWhiteSpace($BackendImageDigest))) {
+        throw "Both -WebImageDigest and -BackendImageDigest must be supplied together."
+    }
+
+    $savedTag = if ($SavedState -and $SavedState.imageTag) { "$($SavedState.imageTag)" } else { '' }
+    $savedWebDigest = if ($SavedState -and $SavedState.webImageDigest) { "$($SavedState.webImageDigest)" } else { '' }
+    $savedBackendDigest = if ($SavedState -and $SavedState.backendImageDigest) { "$($SavedState.backendImageDigest)" } else { '' }
+
+    $resolvedTag = ''
+    $resolvedWebDigest = ''
+    $resolvedBackendDigest = ''
+
+    if ($hasTag) {
+        if ([string]::IsNullOrWhiteSpace($ImageTag)) {
+            throw "-ImageTag cannot be empty."
+        }
+        if ($SkipBuild -and (($savedWebDigest -and $savedBackendDigest) -or ($savedTag -and $ImageTag -cne $savedTag))) {
+            throw "-SkipBuild requested with -ImageTag '$ImageTag', which differs from saved tag/digests."
+        }
+        $resolvedTag = $ImageTag
+    } elseif ($hasAnyDigest) {
+        if ($SkipBuild -and ($savedTag -or ($savedWebDigest -and $WebImageDigest -cne $savedWebDigest) -or ($savedBackendDigest -and $BackendImageDigest -cne $savedBackendDigest))) {
+            throw "-SkipBuild requested with digests that differ from saved tag/digests."
+        }
+        $resolvedWebDigest = $WebImageDigest
+        $resolvedBackendDigest = $BackendImageDigest
+    } elseif ($savedWebDigest -and $savedBackendDigest) {
+        $resolvedWebDigest = $savedWebDigest
+        $resolvedBackendDigest = $savedBackendDigest
+    } elseif ($savedTag) {
+        $resolvedTag = $savedTag
+    } else {
+        throw "Prebuilt GHCR mode requires an explicit -ImageTag (e.g. v1.0.0) or paired -WebImageDigest and -BackendImageDigest. ':latest' is not allowed."
+    }
+
+    if ($resolvedTag) {
+        if ($resolvedTag -ieq 'latest') {
+            throw "'-ImageTag latest' is not allowed. Pin an explicit release tag (e.g. v1.0.0) or paired digests."
+        }
+        if ($resolvedTag -cmatch '^sha256:') {
+            throw "Pass separate -WebImageDigest and -BackendImageDigest instead of a single digest in -ImageTag."
+        }
+        if ($resolvedTag -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z') {
+            throw "Invalid -ImageTag '$resolvedTag'."
+        }
+        $webImage = "$prefix/excalidraw-web:$resolvedTag"
+        $backendImage = "$prefix/excalidraw-backend:$resolvedTag"
+    } else {
+        $digestRe = '^sha256:[0-9a-f]{64}\z'
+        if ($resolvedWebDigest -cnotmatch $digestRe) {
+            throw "Invalid -WebImageDigest '$resolvedWebDigest'. Expected lowercase 'sha256:<64 hex chars>'."
+        }
+        if ($resolvedBackendDigest -cnotmatch $digestRe) {
+            throw "Invalid -BackendImageDigest '$resolvedBackendDigest'. Expected lowercase 'sha256:<64 hex chars>'."
+        }
+        $webImage = "$prefix/excalidraw-web@$resolvedWebDigest"
+        $backendImage = "$prefix/excalidraw-backend@$resolvedBackendDigest"
+    }
+
+    return @{
+        imageSource         = 'prebuilt'
+        deployRegistry      = $false
+        prebuiltImagePrefix = $prefix
+        imageTag            = $resolvedTag
+        webImageDigest      = $resolvedWebDigest
+        backendImageDigest  = $resolvedBackendDigest
+        webImage            = $webImage
+        backendImage        = $backendImage
+    }
+}

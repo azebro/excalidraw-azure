@@ -29,15 +29,34 @@ Record actual values privately after deployment, not in this example.
 | Container App | `<container-app>` | min 0 / max 1 replica |
 | Container Apps Environment | `<container-apps-environment>` | Consumption |
 | Managed certificate | `<managed-certificate>` | Subject matches your custom domain; ACA-managed DigiCert certificate |
-| Container Registry | `<registry-name>` | Basic, admin user off |
+| Container Registry | `<registry-name>` | Optional (`deployRegistry = true`); Basic, admin user off. Omitted in `-UsePrebuiltImages` zero-ACR mode |
 | Storage account | `<storage-account>` | Blob container `excalidraw`; shared keys off; versioning + 30-day soft delete; lock `protect-drawings` (CanNotDelete) |
-| Managed identity | `<managed-identity>` | `AcrPull` on the registry + `Storage Blob Data Contributor` on the `excalidraw` container only |
+| Managed identity | `<managed-identity>` | `Storage Blob Data Contributor` on the `excalidraw` container only (plus `AcrPull` on the registry when `deployRegistry = true`) |
 | Log Analytics | `<log-analytics-workspace>` | 30-day retention |
 
-Images use `<registry-name>.azurecr.io/excalidraw-web:<build-tag>` and
-`<registry-name>.azurecr.io/excalidraw-backend:<build-tag>`. A build tag
-contains the UTC build time and git commit. ACR build logs are saved in
-`scripts/logs/` (gitignored).
+Images use either:
+
+- **ACR build mode (default):** `<registry-name>.azurecr.io/excalidraw-web:<build-tag>`
+  and `<registry-name>.azurecr.io/excalidraw-backend:<build-tag>`. ACR build
+  logs are saved in `scripts/logs/` (gitignored).
+- **Prebuilt GHCR mode (`-UsePrebuiltImages`, no ACR):**
+  `ghcr.io/azebro/excalidraw-web:<tag>` and
+  `ghcr.io/azebro/excalidraw-backend:<tag>` (or paired `-WebImageDigest` and
+  `-BackendImageDigest`). `:latest` is rejected.
+
+> **First-time GHCR publishing note (maintainers / forks):** GitHub creates
+> new GHCR packages as **private** by default even for public repos. After
+> the first `.github/workflows/release.yml` publish, switch both
+> `excalidraw-web` and `excalidraw-backend` packages to **Public** in GitHub
+> Package Settings so ACA zero-ACR deployments can pull anonymously without
+> `401 Unauthorized`.
+
+Verify published provenance attestations locally with:
+
+```sh
+gh attestation verify oci://ghcr.io/azebro/excalidraw-backend:<tag> --owner azebro
+gh attestation verify oci://ghcr.io/azebro/excalidraw-web:<tag> --owner azebro
+```
 
 ### Entra ID
 
@@ -71,7 +90,10 @@ az login --tenant <tenant-id>
 az account set --subscription $subscriptionId
 cd scripts
 ./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+# Default: build images into a private Azure Container Registry (~$5-12/mo)
 ./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain
+# Or zero-ACR prebuilt GHCR mode (~$0-5/mo, ~2 min; pin a release tag, never :latest):
+# ./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -UsePrebuiltImages -ImageTag v1.0.0
 # Add the CNAME and TXT records printed by script 2 at your DNS provider.
 ./3-configure-custom-domain.ps1
 ```
@@ -79,9 +101,10 @@ cd scripts
 Alternatively, run
 `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`
 from `scripts/`; it pauses for DNS setup and forwards `-AdditionalUsers`,
-`-LocalDocker`, and `-SkipBuild`. All scripts run in PowerShell 7+ on
-Windows, Linux, and macOS (DNS checks use `Resolve-DnsName` on Windows and
-`dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all.ps1`
+`-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`, `-ImageTag`,
+`-WebImageDigest`, `-BackendImageDigest`, and `-PrebuiltImagePrefix`. All
+scripts run in PowerShell 7+ on Windows, Linux, and macOS (DNS checks use
+`Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all.ps1`
 require explicit subscription and domain values even on reruns. Script 2
 can restore these values from saved state for ordinary reruns, such as
 `./2-deploy-infra.ps1 -SkipBuild`; a fresh deployment (including

@@ -46,10 +46,12 @@ The values below are examples, not a record of an existing deployment.
   subscription whose tenant is a "Default Directory" in which that
   account is a member/owner. App registration and who-can-sign-in depend on that
   tenant (see [architecture.md](architecture.md#identity--access)).
-- **Images are built from this repo.** The maintained Firebase-free
-  frontend (kitsteam fork) must be rebuilt for a single hostname, and the
-  backend is custom. Images are built with `az acr build` (no local Docker
-  needed) into a Basic ACR.
+- **Images are built from this repo (or pulled from GHCR).** The maintained
+  Firebase-free frontend (kitsteam fork) must be rebuilt for a single hostname,
+  and the backend is custom. Images can be built into a Basic ACR via
+  `az acr build` / `-LocalDocker`, or deployed without an ACR via
+  `-UsePrebuiltImages -ImageTag <tag>` from GitHub Container Registry
+  (published by `.github/workflows/release.yml` with provenance attestations).
 - **Excalidraw upstream has no official persistence backend.** Persistence
   is provided by `backend/` on Azure Blob Storage (see
   [data-storage-options.md](data-storage-options.md)).

@@ -23,6 +23,9 @@ param retentionDays int = 30
 @description('CanNotDelete lock on the storage account holding the drawings')
 param enableStorageDeleteLock bool = true
 
+@description('Provision an Azure Container Registry (set false when deploying prebuilt GHCR images)')
+param deployRegistry bool = true
+
 resource rg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
   name: resourceGroupName
   location: location
@@ -48,7 +51,7 @@ module environment 'modules/containerAppsEnvironment.bicep' = {
   }
 }
 
-module registry 'modules/registry.bicep' = {
+module registry 'modules/registry.bicep' = if (deployRegistry) {
   name: 'registry'
   scope: rg
   params: {
@@ -74,7 +77,7 @@ module identity 'modules/identity.bicep' = {
   params: {
     location: location
     name: 'id-excalidraw-${nameSuffix}'
-    registryName: registry.outputs.registryName
+    registryName: deployRegistry ? registry!.outputs.registryName : ''
     storageAccountName: storage.outputs.accountName
     storageContainerName: storage.outputs.containerName
   }
@@ -82,8 +85,8 @@ module identity 'modules/identity.bicep' = {
 
 output resourceGroupName string = rg.name
 output environmentId string = environment.outputs.environmentId
-output registryName string = registry.outputs.registryName
-output registryLoginServer string = registry.outputs.loginServer
+output registryName string = deployRegistry ? registry!.outputs.registryName : ''
+output registryLoginServer string = deployRegistry ? registry!.outputs.loginServer : ''
 output storageAccountName string = storage.outputs.accountName
 output storageBlobEndpoint string = storage.outputs.blobEndpoint
 output storageContainerName string = storage.outputs.containerName

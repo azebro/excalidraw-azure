@@ -16,7 +16,22 @@
   instead (e.g. if ACR Tasks are unavailable for your subscription type).
 
 .PARAMETER SkipBuild
-  Redeploy using the image tag from the previous run (infra/config changes only).
+  Redeploy using the image tag/digests from the previous run (infra/config changes only).
+
+.PARAMETER UsePrebuiltImages
+  Pull prebuilt public GHCR images without provisioning an Azure Container Registry.
+
+.PARAMETER ImageTag
+  Pinned release tag (e.g. v1.0.0 or sha-...) for prebuilt GHCR images. ':latest' is rejected.
+
+.PARAMETER WebImageDigest
+  Immutable sha256:... digest for excalidraw-web (must be paired with -BackendImageDigest).
+
+.PARAMETER BackendImageDigest
+  Immutable sha256:... digest for excalidraw-backend (must be paired with -WebImageDigest).
+
+.PARAMETER PrebuiltImagePrefix
+  Registry path prefix for prebuilt images (default: ghcr.io/azebro).
 #>
 param(
     [string]$SubscriptionId = "",
@@ -26,7 +41,12 @@ param(
     [string]$NameSuffix = "",
     [switch]$NewDeployment,
     [switch]$SkipBuild,
-    [switch]$LocalDocker
+    [switch]$LocalDocker,
+    [switch]$UsePrebuiltImages,
+    [string]$ImageTag = "",
+    [string]$WebImageDigest = "",
+    [string]$BackendImageDigest = "",
+    [string]$PrebuiltImagePrefix = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +74,17 @@ foreach ($param in $identityParams.Keys) {
     }
     Set-Variable -Name $param -Value $saved
 }
+
+$imageConfig = Resolve-ImageDeploymentConfig `
+    -UsePrebuiltImages:$UsePrebuiltImages `
+    -ImageTag $ImageTag `
+    -WebImageDigest $WebImageDigest `
+    -BackendImageDigest $BackendImageDigest `
+    -PrebuiltImagePrefix $PrebuiltImagePrefix `
+    -LocalDocker:$LocalDocker `
+    -SkipBuild:$SkipBuild `
+    -SavedState $state `
+    -BoundParams $PSBoundParameters
 
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or [string]::IsNullOrWhiteSpace($CustomDomain)) {
     throw "Specify -SubscriptionId and -CustomDomain for a first or -NewDeployment run. Reruns restore these values from $stateFile."
@@ -90,16 +121,23 @@ function Save-State([hashtable]$extra) {
     Write-LocalJson -Path $stateFile -Object $s
     $script:state = [pscustomobject]$s
 }
-# Persist identity up-front so a failed run is resumed, not duplicated.
-Save-State @{}
+# Persist identity and image mode up-front so a failed run is resumed, not
+# duplicated or misclassified as ACR. Only seed prebuiltImagePrefix on a first
+# deploy so a typo'd upgrade prefix isn't cached before Stage 3 succeeds.
+$initialExtra = @{ imageSource = $imageConfig.imageSource }
+if ($imageConfig.imageSource -eq 'prebuilt' -and (-not $state -or [string]::IsNullOrWhiteSpace($state.prebuiltImagePrefix))) {
+    $initialExtra.prebuiltImagePrefix = $imageConfig.prebuiltImagePrefix
+}
+Save-State $initialExtra
 
 # --- Stage 1: foundation -------------------------------------------------------
-Write-Host "`n[1/3] Deploying foundation (infra/main.bicep)..." -ForegroundColor Cyan
+Write-Host "`n[1/3] Deploying foundation (infra/main.bicep, deployRegistry=$($imageConfig.deployRegistry))..." -ForegroundColor Cyan
+$deployRegistryStr = if ($imageConfig.deployRegistry) { 'true' } else { 'false' }
 $found = Invoke-Az deployment sub create `
     --name "excalidraw-foundation-$NameSuffix" `
     --location $Location `
     --template-file (Join-Path $repoRoot "infra" "main.bicep") `
-    --parameters location=$Location resourceGroupName=$ResourceGroupName nameSuffix=$NameSuffix `
+    --parameters location=$Location resourceGroupName=$ResourceGroupName nameSuffix=$NameSuffix deployRegistry=$deployRegistryStr `
     -o json | ConvertFrom-Json
 $f = $found.properties.outputs
 Save-State @{
@@ -112,13 +150,23 @@ Save-State @{
 # --- Stage 2: images -----------------------------------------------------------
 $registry = $f.registryName.value
 $loginServer = $f.registryLoginServer.value
-if ($SkipBuild) {
+$tag = ''
+if ($imageConfig.imageSource -eq 'prebuilt') {
+    $webImage = $imageConfig.webImage
+    $backendImage = $imageConfig.backendImage
+    $loginServer = ''
+    Write-Host "`n[2/3] Skipping ACR build; using prebuilt GHCR images:" -ForegroundColor Yellow
+    Write-Host "  web:     $webImage" -ForegroundColor DarkGray
+    Write-Host "  backend: $backendImage" -ForegroundColor DarkGray
+} elseif ($SkipBuild) {
     if (-not $state.imageTag) { throw "-SkipBuild requested but no previous imageTag in $stateFile." }
     $tag = $state.imageTag
     foreach ($repo in 'excalidraw-web', 'excalidraw-backend') {
         & az acr repository show --name $registry --image "${repo}:$tag" -o none 2>$null
         if ($LASTEXITCODE -ne 0) { throw "-SkipBuild: image ${repo}:$tag not found in registry $registry. Run without -SkipBuild." }
     }
+    $webImage = "$loginServer/excalidraw-web:$tag"
+    $backendImage = "$loginServer/excalidraw-backend:$tag"
     Write-Host "`n[2/3] Skipping build, reusing verified tag $tag" -ForegroundColor Yellow
 } else {
     $sha = (& git -C $repoRoot rev-parse --short HEAD 2>$null)
@@ -144,7 +192,9 @@ if ($SkipBuild) {
                 -LogDir (Join-Path $PSScriptRoot 'logs')
         }
     }
-    Save-State @{ imageTag = $tag }
+    $webImage = "$loginServer/excalidraw-web:$tag"
+    $backendImage = "$loginServer/excalidraw-backend:$tag"
+    Save-State @{ imageTag = $tag; webImageDigest = ''; backendImageDigest = '' }
 }
 
 # --- Stage 3: Container App ----------------------------------------------------
@@ -190,8 +240,8 @@ Write-LocalJson -Path $paramsFile -Object ([ordered]@{
         identityClientId      = @{ value = $f.identityClientId.value }
         storageBlobEndpoint   = @{ value = $f.storageBlobEndpoint.value }
         storageContainerName  = @{ value = $f.storageContainerName.value }
-        webImage              = @{ value = "$loginServer/excalidraw-web:$tag" }
-        backendImage          = @{ value = "$loginServer/excalidraw-backend:$tag" }
+        webImage              = @{ value = $webImage }
+        backendImage          = @{ value = $backendImage }
         entraTenantId         = @{ value = $entra.tenantId }
         entraClientId         = @{ value = $entra.appId }
         entraClientSecret     = @{ value = $entra.clientSecret }
@@ -210,11 +260,18 @@ try {
     Remove-Item $paramsFile -Force -ErrorAction SilentlyContinue
 }
 $a = $app.properties.outputs
-Save-State @{
+$stage3State = @{
     defaultFqdn                = $a.defaultFqdn.value
     customDomainVerificationId = $a.customDomainVerificationId.value
     latestRevisionName         = $a.latestRevisionName.value
 }
+if ($imageConfig.imageSource -eq 'prebuilt') {
+    $stage3State.prebuiltImagePrefix = $imageConfig.prebuiltImagePrefix
+    $stage3State.imageTag = $imageConfig.imageTag
+    $stage3State.webImageDigest = $imageConfig.webImageDigest
+    $stage3State.backendImageDigest = $imageConfig.backendImageDigest
+}
+Save-State $stage3State
 
 # --- Allow sign-in on the default hostname too ---------------------------------
 # Lets you sign in via https://<app>.<env>.azurecontainerapps.io before (or
@@ -305,12 +362,13 @@ $sub = ($CustomDomain -split '\.')[0]
 if ($healthy) {
     Write-Host "`nDeployment complete and healthy (Easy Auth enforcing sign-in, storage reachable)." -ForegroundColor Green
 } else {
-    Write-Warning "Revision $rev did not become healthy. Inspect with:`n  az containerapp logs show -g $rg -n $appName --container backend --tail 100`n  az containerapp revision show -g $rg -n $appName --revision $rev"
+    Write-Warning "Revision $rev did not become healthy. Inspect with:`n  az containerapp logs show -g $rg -n $appName --type system --tail 50`n  az containerapp logs show -g $rg -n $appName --container backend --tail 100`n  az containerapp revision show -g $rg -n $appName --revision $rev"
 }
 Write-Host "Resource group:   $rg"
 Write-Host "Container App:    $appName  (revision $rev)"
 Write-Host "Default hostname: https://$($a.defaultFqdn.value)"
-Write-Host "Images:           $loginServer/excalidraw-{web,backend}:$tag"
+Write-Host "Web image:        $webImage"
+Write-Host "Backend image:    $backendImage"
 Write-Host "Drawings stored:  $($f.storageBlobEndpoint.value)$($f.storageContainerName.value)"
 if (-not $binding.certificateId) {
     Write-Host "`nIf not done yet, add these DNS records at your DNS provider, then run ./3-configure-custom-domain.ps1 :" -ForegroundColor Yellow

@@ -4,8 +4,8 @@
 
 Self-hosted [Excalidraw](https://excalidraw.com) with Entra ID sign-in, live
 collaboration, and drawings stored in Azure Blob Storage. It runs as one
-Azure Container App that scales to zero. Expected cost is about $5–12 a
-month for light use.
+Azure Container App that scales to zero. Expected cost is about **$0–5/month**
+using prebuilt GHCR images (no ACR), or about $5–12/month with a private ACR.
 
 - **Deployment inputs:** choose your own Azure subscription, deploying
   account, and custom domain (examples use `https://draw.example.com`).
@@ -45,7 +45,7 @@ backend/                Node service: collab relay + Blob storage API (+ tests)
 web/                    Dockerfile building the Excalidraw frontend + nginx.conf
 infra/main.bicep        stage 1 (subscription scope): RG, Log Analytics, ACA env, ACR, Storage, identity
 infra/app.bicep         stage 2: Container App + Easy Auth
-infra/modules/          logAnalytics, containerAppsEnvironment, registry, storage, identity
+infra/modules/          logAnalytics, containerAppsEnvironment, registry, storage, identity, acrPullRole
 scripts/                1-register-entra-app, 2-deploy-infra, 3-configure-custom-domain, deploy-all
 e2e/                    local browser E2E harness (Playwright + Chromium/Edge)
 docs/                   requirements, architecture, storage options, design reviews, deployment runbook
@@ -86,17 +86,27 @@ certificate. Until the binding is `SniEnabled`, browsers get
 `ERR_CONNECTION_RESET` on the custom domain. If the script times out,
 just rerun it, and it picks up where it left off.
 
+Or deploy **without an Azure Container Registry** (~$0–5/month, ~2 min) using
+prebuilt public images from GitHub Container Registry (pin an explicit release
+tag — `:latest` is rejected — or paired `-WebImageDigest` / `-BackendImageDigest`):
+
+```powershell
+./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -UsePrebuiltImages -ImageTag v1.0.0
+```
+
 Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`,
 which runs all three and pauses for the DNS step (it also forwards
-`-AdditionalUsers`, `-LocalDocker`, and `-SkipBuild`). The scripts work in
-PowerShell 7+ on Windows, Linux, and macOS (script 3 uses `Resolve-DnsName`
-on Windows and `dig` / `nslookup` on Linux/macOS). Script 1 and `deploy-all`
-require both values explicitly on every run. Script 2 can restore them from
-saved state for reruns; a fresh deployment (including `-NewDeployment`) needs
-explicit values. The scripts are idempotent. State lives in gitignored
-`scripts/*.local.json` files (user-only ACL). The Entra client secret is
-the only secret, so keep a copy in a password manager. ACR build logs are
-saved to `scripts/logs/`.
+`-AdditionalUsers`, `-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`,
+`-ImageTag`, `-WebImageDigest`, `-BackendImageDigest`, and
+`-PrebuiltImagePrefix`). The scripts work in PowerShell 7+ on Windows, Linux,
+and macOS (script 3 uses `Resolve-DnsName` on Windows and `dig` / `nslookup`
+on Linux/macOS). Script 1 and `deploy-all` require both values explicitly on
+every run. Script 2 can restore them from saved state for reruns; a fresh
+deployment (including `-NewDeployment`) needs explicit values. Switching
+between ACR and prebuilt GHCR modes requires `-NewDeployment`. State lives in
+gitignored `scripts/*.local.json` files (user-only ACL). The Entra client
+secret is the only secret, so keep a copy in a password manager. ACR build
+logs are saved to `scripts/logs/`.
 
 > Before DNS is set up, you can already sign in at the default
 > `https://<app>.<env>.<region>.azurecontainerapps.io` hostname printed by
@@ -124,7 +134,7 @@ saved to `scripts/logs/`.
 
 | Task | How |
 |---|---|
-| Redeploy after code changes | `./2-deploy-infra.ps1` (keeps the custom domain bound and fails if its TLS breaks) |
+| Redeploy after code changes | `./2-deploy-infra.ps1` (ACR mode rebuilds; prebuilt mode upgrades with `-ImageTag vX.Y.Z`; keeps custom domain bound) |
 | Config-only redeploy | `./2-deploy-infra.ps1 -SkipBuild` |
 | Add a user | Invite them as a guest in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -AdditionalUsers user@example.com` |
 | Rotate Entra secret (yearly; expiry in `entra-app.local.json`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |

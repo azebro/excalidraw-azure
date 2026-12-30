@@ -2,7 +2,8 @@
 
 Excalidraw on Azure Container Apps (ACA) with Entra ID sign-in, live
 collaboration, and drawings stored in Azure Blob Storage. Everything scales
-to zero; the only always-on cost is the container registry.
+to zero; with optional prebuilt GHCR images (`-UsePrebuiltImages`), no
+container registry is provisioned at all.
 
 ## Overview
 
@@ -43,8 +44,8 @@ flowchart TB
 | `web` container | `web/Dockerfile`: [kitsteam/excalidraw](https://github.com/kitsteam/excalidraw) pinned commit, built with same-origin URLs, served by `nginx-unprivileged` (0.25 vCPU / 0.5 GiB) | Excalidraw editor + reverse proxy to `backend` |
 | `backend` container | `backend/` (Node 24, `socket.io`, `@azure/storage-blob`, `@azure/identity`; 0.5 vCPU / 1 GiB) | Live-collab relay + storage API (scenes / rooms / files) on Blob |
 | Storage | StorageV2 Standard LRS, shared-key access **disabled**, versioning, 30-day soft delete, lifecycle pruning of old versions, `CanNotDelete` lock | Durable drawing storage |
-| Identity | User-assigned managed identity: `AcrPull` on the registry, `Storage Blob Data Contributor` on the **container only** | No secrets for storage or registry |
-| Registry | ACR Basic, admin user disabled | Images built from this repo |
+| Identity | User-assigned managed identity: `Storage Blob Data Contributor` on the **container only**, plus `AcrPull` on the registry when `deployRegistry = true` | No secrets for storage or registry |
+| Registry | Optional ACR Basic (`deployRegistry = true`, admin user disabled) or public GHCR images (`deployRegistry = false`) | Built from this repo via `az acr build`, `-LocalDocker`, or `.github/workflows/release.yml` |
 | Observability | Log Analytics (30-day retention) | Container logs (backend logs every API call) |
 
 ### Why the frontend is built from source
@@ -276,9 +277,11 @@ room survives everyone leaving and the app scaling to zero.
 - Client secret: 1 year; rotate with
   `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret`
   then `2-deploy-infra.ps1 -SkipBuild`.
-- Workload identity: one user-assigned identity for both ACR pull and
-  Blob access. Created and granted roles **before** the app exists, so the
-  first revision can start.
+- Workload identity: one user-assigned identity for Blob access (and ACR
+  pull when `deployRegistry = true`; `AcrPull` lives in conditional module
+  `infra/modules/acrPullRole.bicep` with a stable role-assignment GUID).
+  Created and granted roles **before** the app exists, so the first revision
+  can start.
 
 ## Security summary
 
@@ -299,14 +302,14 @@ room survives everyone leaving and the app scaling to zero.
 | Resource | ~Monthly |
 |---|---|
 | Container Apps (0.75 vCPU / 1.5 GiB while active; scale to zero; monthly free grant) | $0–5 |
-| Container Registry Basic | ~$5 |
+| Container Registry Basic (omitted in `-UsePrebuiltImages` zero-ACR mode) | $0 (GHCR) or ~$5 (ACR) |
 | Blob Storage (LRS Hot, MBs of data, versions) | < $0.50 |
 | Log Analytics | ~$0–2 |
 | Managed cert, ingress, Entra | free |
-| **Total** | **~$5–12** |
+| **Total** | **~$0–5 (GHCR) / ~$5–12 (ACR)** |
 
-Swapping ACR for public GHCR images would cut about $5 more (see
-[Future work](#future-work)).
+Using prebuilt GHCR images skips ACR provisioning (`deployRegistry = false`)
+and cuts ~$5/month.
 
 ## Deployment pipeline
 
@@ -329,4 +332,4 @@ See the [README deployment examples](../README.md#deploy).
 
 - My drawings: folders/search, thumbnails, and an option to encrypt
   drawings with a user-held key.
-- GitHub Actions build → GHCR or ACR (OIDC) instead of local/ACR Tasks.
+- Automated Azure deployment from GitHub Actions via OIDC (optional).
