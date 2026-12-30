@@ -1,5 +1,7 @@
 # Excalidraw on Azure Container Apps
 
+[![CI](https://github.com/azebro/excalidraw-azure/actions/workflows/ci.yml/badge.svg)](https://github.com/azebro/excalidraw-azure/actions/workflows/ci.yml)
+
 Self-hosted [Excalidraw](https://excalidraw.com) with Entra ID sign-in, live
 collaboration, and drawings stored in Azure Blob Storage. It runs as one
 Azure Container App that scales to zero. Expected cost is about $5–12 a
@@ -137,10 +139,16 @@ saved to `scripts/logs/`.
 ```powershell
 cd backend; npm install; npm test                  # 32 unit tests (in-memory store)
 
-# Integration against Azurite (Blob emulator):
-npx -p azurite@3 azurite-blob --location .azurite   # separate terminal
+# Integration against Azurite (Blob emulator, pinned in backend/devDependencies):
+./node_modules/.bin/azurite-blob --location ../.azurite   # separate terminal
 $env:AZURE_STORAGE_CONNECTION_STRING = "<Azurite dev connection string>"
 node test/azurite.integration.mjs
+```
+
+PowerShell 7 deployment script syntax and helper checks:
+
+```powershell
+pwsh -NoProfile -NonInteractive -File scripts/test-scripts.ps1
 ```
 
 **Browser E2E** (share link, live collab between 3 browsers, late joiner,
@@ -157,8 +165,8 @@ delete with unassign or with drawings):
    My drawings test, `DEV_USER_ID=<any GUID>`. This stands in for the
    Easy Auth identity header; never set it in Azure.
 4. Run `node e2e/proxy.mjs <excalidraw-app/build>`.
-5. Run `cd e2e; npm install; npm test; npm run test:drawings`. By default
-   this launches Playwright's bundled Chromium (`npx playwright-core install chromium`)
+5. Run `cd e2e; npm ci; npm test; npm run test:drawings`. By default
+   this launches Playwright's bundled Chromium (`./node_modules/.bin/playwright-core install chromium`)
    and falls back to installed Microsoft Edge or Google Chrome. Set
    `E2E_BROWSER_CHANNEL` (for example `msedge`, `chrome`, or `chromium`) to
    pin a specific browser.
@@ -186,6 +194,10 @@ delete with unassign or with drawings):
 | `ERR_CONNECTION_RESET` on the custom domain | The hostname isn't bound to a certificate yet (`az containerapp hostname list` shows `Disabled`). Rerun script 3, which waits for the cert and binds it |
 | Custom-domain bind fails | Check CNAME/TXT records (`Resolve-DnsName` on Windows, or `dig +short $customDomain CNAME` and `dig +short "asuid.$customDomain" TXT` on Linux/macOS), then rerun script 3 |
 | "Server busy" on save | Upload budget hit. Retry, or raise `UPLOAD_BUDGET_BYTES` in `infra/app.bicep` |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI checks, and review expectations.
 
 ## License
 

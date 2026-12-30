@@ -1,0 +1,240 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  backend-infra-scripts:
+    name: Backend, Azurite, Bicep & Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies & run unit tests
+        run: |
+          npm --prefix backend ci
+          npm --prefix backend test
+
+      - name: Run Azurite Blob integration tests
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;
+        run: |
+          mkdir -p /tmp/azurite-it
+          ./backend/node_modules/.bin/azurite-blob --location /tmp/azurite-it --silent > /tmp/azurite-it.log 2>&1 &
+          AZ_PID=$!
+          trap 'kill "$AZ_PID" 2>/dev/null || true; wait "$AZ_PID" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if ! kill -0 "$AZ_PID" 2>/dev/null; then
+              echo "Azurite exited unexpectedly:"
+              cat /tmp/azurite-it.log
+              exit 1
+            fi
+            if node -e 'import("node:net").then(({connect}) => { const s = connect(10000, "127.0.0.1", () => { s.end(); process.exit(0); }); s.on("error", () => process.exit(1)); })'; then
+              break
+            fi
+            sleep 1
+            if [ "$i" -eq 30 ]; then
+              echo "Timed out waiting for Azurite on 127.0.0.1:10000"
+              cat /tmp/azurite-it.log
+              exit 1
+            fi
+          done
+
+          node backend/test/azurite.integration.mjs
+
+      - name: Validate Bicep templates
+        env:
+          AZURE_BICEP_CHECK_VERSION: "false"
+        run: |
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/app.bicep --stdout > /dev/null
+
+      - name: Validate PowerShell deployment scripts
+        run: pwsh -NoProfile -NonInteractive -File scripts/test-scripts.ps1
+
+  web-and-e2e:
+    name: Web Build, Lint & Browser E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build backend Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          push: false
+          load: true
+          tags: excalidraw-backend:ci
+
+      - name: Build web build stage
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: web
+          target: build
+          push: false
+          load: true
+          tags: excalidraw-web:build
+          cache-from: type=gha,scope=web
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=web' || '' }}
+
+      - name: Typecheck & lint overlay files
+        run: |
+          docker run --rm excalidraw-web:build yarn test:typecheck
+          docker run --rm excalidraw-web:build sh -ec '
+            git status --porcelain -uall > /tmp/status.txt
+            ts_files=""
+            prettier_files=""
+            while IFS= read -r line; do
+              status="${line%"${line#??}"}"
+              file="${line#???}"
+              case "$status" in
+                *D*) continue ;;
+              esac
+              case "$file" in
+                excalidraw-app/index.tsx|.env.production.local) continue ;;
+              esac
+              case "$file" in
+                *.ts|*.tsx)
+                  ts_files="$ts_files $file"
+                  if [ "$status" = "??" ]; then
+                    prettier_files="$prettier_files $file"
+                  fi
+                  ;;
+                *.scss)
+                  if [ "$status" = "??" ]; then
+                    prettier_files="$prettier_files $file"
+                  fi
+                  ;;
+              esac
+            done < /tmp/status.txt
+            if [ -z "$ts_files" ] || [ -z "$prettier_files" ]; then
+              echo "Expected non-empty overlay file lists (ts_files='$ts_files', prettier_files='$prettier_files')"
+              exit 1
+            fi
+            echo "ESLint:$ts_files"
+            # shellcheck disable=SC2086
+            ./node_modules/.bin/eslint --max-warnings=0 $ts_files
+            echo "Prettier:$prettier_files"
+            # shellcheck disable=SC2086
+            ./node_modules/.bin/prettier --check $prettier_files
+          '
+
+      - name: Build final web Docker image & verify nginx config
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: web
+          push: false
+          load: true
+          tags: excalidraw-web:ci
+          cache-from: type=gha,scope=web
+
+      - name: Check nginx configuration & extract built SPA
+        run: |
+          docker run --rm excalidraw-web:ci nginx -t
+          cid=$(docker create excalidraw-web:ci)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          rm -rf /tmp/web-build
+          docker cp "$cid:/usr/share/nginx/html" /tmp/web-build
+          docker rmi -f excalidraw-web:build
+
+      - name: Setup Node.js for E2E
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            e2e/package-lock.json
+
+      - name: Install backend, E2E deps & Playwright Chromium
+        run: |
+          npm --prefix backend ci
+          npm --prefix e2e ci
+          ./e2e/node_modules/.bin/playwright-core install chromium --with-deps
+
+      - name: Run browser E2E tests
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;
+          DEV_USER_ID: 11111111-2222-3333-4444-555555555555
+          E2E_BROWSER_CHANNEL: chromium
+        run: |
+          mkdir -p /tmp/azurite-e2e /tmp/e2e-logs
+          ./backend/node_modules/.bin/azurite-blob --location /tmp/azurite-e2e --silent > /tmp/e2e-logs/azurite.log 2>&1 &
+          AZ_PID=$!
+          BE_PID=""
+          PX_PID=""
+          cleanup() {
+            [ -n "$PX_PID" ] && kill "$PX_PID" 2>/dev/null || true
+            [ -n "$BE_PID" ] && kill "$BE_PID" 2>/dev/null || true
+            kill "$AZ_PID" 2>/dev/null || true
+            wait 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          wait_port() {
+            local name="$1" pid="$2" port="$3" log="$4"
+            for i in $(seq 1 40); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "$name exited unexpectedly:"
+                tail -n 60 "$log" || true
+                exit 1
+              fi
+              if node -e "import('node:net').then(({connect}) => { const s = connect($port, '127.0.0.1', () => { s.end(); process.exit(0); }); s.on('error', () => process.exit(1)); })"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for $name on port $port"
+            tail -n 60 "$log" || true
+            exit 1
+          }
+
+          wait_port "Azurite" "$AZ_PID" 10000 /tmp/e2e-logs/azurite.log
+          node backend/src/server.js > /tmp/e2e-logs/backend.log 2>&1 &
+          BE_PID=$!
+          wait_port "Backend" "$BE_PID" 3002 /tmp/e2e-logs/backend.log
+          node e2e/proxy.mjs /tmp/web-build > /tmp/e2e-logs/proxy.log 2>&1 &
+          PX_PID=$!
+          wait_port "Proxy" "$PX_PID" 8099 /tmp/e2e-logs/proxy.log
+
+          npm --prefix e2e test
+          npm --prefix e2e run test:drawings
+
+      - name: Upload E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-failure-artifacts
+          if-no-files-found: ignore
+          path: |
+            e2e/*.png
+            /tmp/e2e-logs/*.log

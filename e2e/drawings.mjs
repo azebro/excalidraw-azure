@@ -590,6 +590,12 @@ try {
   await b.screenshot({ path: "drawings-b.png" });
 } catch (err) {
   results.failure = String(err?.stack ?? err);
+  const pages = browser.contexts().flatMap((c) => c.pages());
+  for (let i = 0; i < pages.length; i++) {
+    if (!pages[i].isClosed()) {
+      await pages[i].screenshot({ path: `drawings-fail-${i}.png`, timeout: 10000 }).catch(() => {});
+    }
+  }
 } finally {
   results.apiCalls = [...new Set(api)];
   results.pageErrors = errors;

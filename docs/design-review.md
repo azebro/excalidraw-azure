@@ -44,8 +44,8 @@ role assignment via an `existing` chain, lock scope, the lifecycle
 ## Open / accepted
 
 - Base images (`node:22-bookworm`, `node:24-alpine`,
-  `nginx-unprivileged:1.27-alpine`) use version tags rather than digests.
-  Pin by digest and add Renovate/Dependabot when moving to CI.
+  `nginx/nginx-unprivileged:1.30-alpine`) are pinned by multi-arch
+  `@sha256:` digest with Dependabot enabled (resolved in Round 9).
 - No per-user quotas or rate limits; single LRS region; public storage
   endpoint (RBAC-gated) because ACA Consumption has no VNet here.
 
@@ -241,3 +241,42 @@ Code review (after implementation):
 | 5 | Low | `Write-LocalJson` used default `ConvertTo-Json` depth (2) | ✅ Fixed: added `-Depth 10` safeguard in `scripts/common.ps1` |
 
 Verification note: `pwsh`, Docker daemon access, and `nginx` are unavailable in this local environment, so PowerShell 7 syntax and `web/nginx.conf` were verified by independent static review. Run `docker build web` (or `nginx -t` inside the container) and a `pwsh` smoke check where available before deploying to Azure.
+
+## Round 9 — GitHub Actions CI, Dependabot, pinned digests, and contributor docs (2026-12-30)
+
+Implemented GitHub Issue #2: offline CI workflows (`ci.yml` and
+`upstream-drift.yml`), Dependabot, multi-arch digest pinning (including
+migrating off EOL `nginxinc/nginx-unprivileged:1.27-alpine` to
+`nginx/nginx-unprivileged:1.30-alpine`), `e2e/package-lock.json`, pinned
+`azurite` devDependency, `scripts/test-scripts.ps1`, `CONTRIBUTING.md`,
+and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `e2e/package-lock.json` was missing, leaving CI unpinned and Dependabot `/e2e` without a lockfile | ✅ Fixed: generated clean `e2e/package-lock.json` from `https://registry.npmjs.org/` (0 `sha1-` hashes) and switched CI to `npm --prefix e2e ci` |
+| 2 | High | `npx -y -p azurite@3` pulled an unpinned floating package twice per CI run | ✅ Fixed: added `azurite` (`^3.38.0`) to `backend/package.json` `devDependencies` (excluded from prod image via `--omit=dev`) |
+| 3 | High | `git status --porcelain` without `-uall` skips files in new untracked subdirs, and `npx` could hit the network | ✅ Fixed: uses `git status --porcelain -uall`, fail-closed non-empty assertions, and `./node_modules/.bin/{eslint,prettier}` |
+| 4 | High | `e2e/e2e.mjs` took screenshots only on success, lacked watchdog/assertions, and used fixed sleeps | ✅ Fixed: added `assert` checks, exit code 1 on failure, 5-min watchdog, canvas/element polling, failure screenshots in both E2E scripts, and `kill -0` readiness checks + log uploads |
+| 5 | High | GitHub issue search strips HTML comments, so `upstream-drift.yml` would open duplicate issues weekly | ✅ Fixed: lists open issues via JSON and filters with `jq` `contains("<!-- upstream-excalidraw-drift -->")`, plus non-cancelling `concurrency` |
+| 6 | High | `registerSW()` `sed` check gives false green if upstream removes/renames it; `public/service-worker.js` unchecked | ✅ Fixed: asserts both `grep` lines and `test -f public/service-worker.js` before patching |
+| 7 | High | Untrusted upstream commit text risks mention/cross-ref injection; shallow clone lacks compare counts | ✅ Fixed: uses GitHub Compare API and writes only validated SHAs, counts, check results, and compare URL |
+| 8 | High | `ci.yml` / `upstream-drift.yml` needed `cancel-in-progress` guard on `main`, `timeout-minutes`, `persist-credentials: false`, and minimal workflow permissions | ✅ Fixed on all jobs and checkouts |
+| 9 | Medium | `nginxinc/nginx-unprivileged:1.27-alpine` is EOL in an archived namespace | ✅ Fixed: migrated to multi-arch `nginx/nginx-unprivileged:1.30-alpine@sha256:...` |
+| 10 | Medium | Buildx GHA cache scoping/eviction and runner disk pressure in `web-and-e2e` | ✅ Fixed: `scope=web`, `cache-to` only on `main`, extract SPA from final `excalidraw-web:ci`, and `docker rmi -f excalidraw-web:build` before Playwright install |
+| 11 | Medium | Inline PowerShell tests inside YAML are unrunnable locally | ✅ Fixed: extracted to `scripts/test-scripts.ps1` with OS-guarded mode checks and invalid-DNS-name tests |
+| 12 | Medium | `az bicep build` version check hits GitHub API | ✅ Fixed: `AZURE_BICEP_CHECK_VERSION=false` |
+| 13 | Medium | `dependencies` label may not exist yet in `upstream-drift.yml` | ✅ Fixed: checks `gh label list` before passing `--label dependencies` |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `e2e/package-lock.json` resolved `playwright-core` from `https://ms-feed-25.pkgs.visualstudio.com/...` instead of `https://registry.npmjs.org/` | ✅ Fixed: removed `e2e/node_modules` and `e2e/package-lock.json`, regenerated against `https://registry.npmjs.org/`, verified 0 non-npmjs URLs and 0 `sha1-` hashes across both lockfiles, and re-ran `npm --prefix e2e ci` |
+| 2 | Medium | `upstream-drift.yml` interpolated `DEFAULT_BRANCH`, `COMPARE_STATUS`, and `AHEAD_BY` without validation/URL-encoding | ✅ Fixed: validated `DEFAULT_BRANCH` (`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`) and URL-encoded via `jq -sRr '@uri'`; validated `COMPARE_STATUS` (`^[a-z]+$`) and `AHEAD_BY` (`^[0-9]+$`) |
+| 3 | Low | `ci.yml` ESLint watch item for modified upstream files; skip `*D*` deleted paths in `git status --porcelain -uall` | ✅ Skipped `*D*` paths; ESLint scope will be verified on the live PR CI run |
+| 4 | Low | `upstream-drift.yml` used `--limit 100`, selected unused `behind_by`, and left `/tmp/patch.err` behind | ✅ Fixed: raised to `--limit 1000`, dropped `behind_by`, discarded stderr cleanly |
+| 5 | Low | Failure `page.screenshot(...)` calls in `e2e/e2e.mjs` and `e2e/drawings.mjs` had no timeout | ✅ Fixed: added `timeout: 10000` |
+| 6 | Low | `Assert-ArrayEqual` in `scripts/test-scripts.ps1` joined elements with `|` | ✅ Fixed: compares `.Count` and elements individually with `-cne` |
+| 7 | Low | `CONTRIBUTING.md` heading mentioned lint without noting it runs in `ci.yml` | ✅ Fixed: clarified in `CONTRIBUTING.md` |
