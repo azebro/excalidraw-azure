@@ -3,11 +3,10 @@
 // the very first revision can pull images and reach storage.
 param location string
 param name string
-param registryName string
+param registryName string = ''
 param storageAccountName string
 param storageContainerName string
 
-var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var blobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
@@ -15,8 +14,13 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' 
   location: location
 }
 
-resource registry 'Microsoft.ContainerRegistry/registries@2025-04-01' existing = {
-  name: registryName
+module acrPull 'acrPullRole.bicep' = if (!empty(registryName)) {
+  name: 'acrPullRole'
+  params: {
+    registryName: registryName
+    identityId: identity.id
+    principalId: identity.properties.principalId
+  }
 }
 
 resource storageAccount 'Microsoft.Storage/storageAccounts@2025-06-01' existing = {
@@ -31,16 +35,6 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2025-06-01'
 resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2025-06-01' existing = {
   parent: blobService
   name: storageContainerName
-}
-
-resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: registry
-  name: guid(registry.id, identity.id, acrPullRoleId)
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
-    principalId: identity.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
 }
 
 // Scoped to the single container, not the whole account.

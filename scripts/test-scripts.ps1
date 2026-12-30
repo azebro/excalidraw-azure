@@ -125,6 +125,126 @@ Assert-Throws {
         -ManagedCertificates @()
 } 'not in environment' 'foreign cert rejected'
 
+# Resolve-ImageDeploymentConfig
+$acrDefault = Resolve-ImageDeploymentConfig -BoundParams @{}
+Assert-Equal "$($acrDefault.imageSource)|$($acrDefault.deployRegistry)" 'acr|True' 'fresh default uses ACR'
+
+$preTag = Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag 'v1.0.0' -BoundParams @{ UsePrebuiltImages = $true; ImageTag = 'v1.0.0' }
+Assert-Equal "$($preTag.imageSource)|$($preTag.deployRegistry)" 'prebuilt|False' 'fresh prebuilt disables ACR'
+Assert-Equal $preTag.webImage 'ghcr.io/azebro/excalidraw-web:v1.0.0' 'prebuilt web image tag'
+Assert-Equal $preTag.backendImage 'ghcr.io/azebro/excalidraw-backend:v1.0.0' 'prebuilt backend image tag'
+
+$wDigest = 'sha256:' + ('a' * 64)
+$bDigest = 'sha256:' + ('b' * 64)
+$preDig = Resolve-ImageDeploymentConfig -UsePrebuiltImages -WebImageDigest $wDigest -BackendImageDigest $bDigest `
+    -PrebuiltImagePrefix 'ghcr.io/my-org/sub' `
+    -BoundParams @{ UsePrebuiltImages = $true; WebImageDigest = $wDigest; BackendImageDigest = $bDigest; PrebuiltImagePrefix = 'ghcr.io/my-org/sub' }
+Assert-Equal $preDig.webImage "ghcr.io/my-org/sub/excalidraw-web@$wDigest" 'prebuilt web digest'
+Assert-Equal $preDig.backendImage "ghcr.io/my-org/sub/excalidraw-backend@$bDigest" 'prebuilt backend digest'
+Assert-Equal $preDig.imageTag '' 'digest mode clears imageTag'
+
+foreach ($badTag in @('latest', 'LATEST', 'bad tag')) {
+    Assert-Throws {
+        Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag $badTag -BoundParams @{ UsePrebuiltImages = $true; ImageTag = $badTag }
+    } "latest|Invalid -ImageTag" "reject tag '$badTag'"
+}
+foreach ($badPrefix in @('', 'GHCR.IO/Azebro', 'ghcr.io/..', 'ghcr.io/.bad')) {
+    Assert-Throws {
+        Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag 'v1.0.0' -PrebuiltImagePrefix $badPrefix `
+            -BoundParams @{ UsePrebuiltImages = $true; ImageTag = 'v1.0.0'; PrebuiltImagePrefix = $badPrefix }
+    } 'empty|Invalid -PrebuiltImagePrefix' "reject prefix '$badPrefix'"
+}
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -WebImageDigest $wDigest -BoundParams @{ UsePrebuiltImages = $true; WebImageDigest = $wDigest }
+} 'Both -WebImageDigest and -BackendImageDigest' 'single digest rejected'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag 'v1.0.0' -WebImageDigest $wDigest -BackendImageDigest $bDigest `
+        -BoundParams @{ UsePrebuiltImages = $true; ImageTag = 'v1.0.0'; WebImageDigest = $wDigest; BackendImageDigest = $bDigest }
+} 'not both' 'tag + digest combined rejected'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag 'v1.0.0' -LocalDocker -BoundParams @{ UsePrebuiltImages = $true; ImageTag = 'v1.0.0'; LocalDocker = $true }
+} '-LocalDocker' 'prebuilt + LocalDocker rejected'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -ImageTag 'v1.0.0' -BoundParams @{ ImageTag = 'v1.0.0' }
+} 'only valid with prebuilt' 'ImageTag rejected in ACR mode'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -BoundParams @{ UsePrebuiltImages = $true }
+} 'requires an explicit -ImageTag' 'prebuilt without tag/digest rejected on first run'
+
+# Legacy state without imageSource defaults to 'acr' and rejects switching.
+$legacyState = [pscustomobject]@{ imageTag = '20261230-abc' }
+$legacyRerun = Resolve-ImageDeploymentConfig -SavedState $legacyState -BoundParams @{}
+Assert-Equal $legacyRerun.imageSource 'acr' 'legacy state defaults to acr'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag 'v1.0.0' -SavedState $legacyState -BoundParams @{ UsePrebuiltImages = $true; ImageTag = 'v1.0.0' }
+} 'differs from existing deployment mode' 'switching legacy acr to prebuilt rejected'
+
+# Existing prebuilt state inherits mode on bare rerun, -SkipBuild, and tag upgrade.
+$preState = [pscustomobject]@{ imageSource = 'prebuilt'; prebuiltImagePrefix = 'ghcr.io/azebro'; imageTag = 'v1.0.0' }
+$inheritRerun = Resolve-ImageDeploymentConfig -SavedState $preState -BoundParams @{}
+Assert-Equal "$($inheritRerun.imageSource)|$($inheritRerun.webImage)" 'prebuilt|ghcr.io/azebro/excalidraw-web:v1.0.0' 'prebuilt bare rerun inherits mode & tag'
+$skipRerun = Resolve-ImageDeploymentConfig -SkipBuild -SavedState $preState -BoundParams @{ SkipBuild = $true }
+Assert-Equal $skipRerun.imageTag 'v1.0.0' 'prebuilt -SkipBuild reuses tag'
+$upgrade = Resolve-ImageDeploymentConfig -ImageTag 'v1.1.0' -SavedState $preState -BoundParams @{ ImageTag = 'v1.1.0' }
+Assert-Equal $upgrade.webImage 'ghcr.io/azebro/excalidraw-web:v1.1.0' 'prebuilt tag upgrade inherits mode'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages:$false -SavedState $preState -BoundParams @{ UsePrebuiltImages = $false }
+} 'differs from existing deployment mode' 'explicit -UsePrebuiltImages:$false rejected on prebuilt stack'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SkipBuild -ImageTag 'v1.1.0' -SavedState $preState -BoundParams @{ SkipBuild = $true; ImageTag = 'v1.1.0' }
+} 'differs from saved tag' 'SkipBuild with different tag rejected'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SkipBuild -PrebuiltImagePrefix 'ghcr.io/other' -SavedState $preState -BoundParams @{ SkipBuild = $true; PrebuiltImagePrefix = 'ghcr.io/other' }
+} 'differs from saved prefix' 'SkipBuild with different prefix rejected'
+foreach ($emptyTag in @('', '   ')) {
+    Assert-Throws {
+        Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag $emptyTag -BoundParams @{ UsePrebuiltImages = $true; ImageTag = $emptyTag }
+    } '-ImageTag cannot be empty' "reject empty tag '$emptyTag'"
+}
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -UsePrebuiltImages -ImageTag $wDigest -BoundParams @{ UsePrebuiltImages = $true; ImageTag = $wDigest }
+} 'WebImageDigest and -BackendImageDigest' 'single digest passed to -ImageTag hints paired params'
+foreach ($badDigest in @('sha256:' + ('A' * 64), 'sha256:short', 'a' * 64)) {
+    Assert-Throws {
+        Resolve-ImageDeploymentConfig -UsePrebuiltImages -WebImageDigest $badDigest -BackendImageDigest $bDigest `
+            -BoundParams @{ UsePrebuiltImages = $true; WebImageDigest = $badDigest; BackendImageDigest = $bDigest }
+    } 'Invalid -WebImageDigest' "reject invalid digest '$badDigest'"
+}
+
+# Digest-pinned saved state & -SkipBuild tag<->digest switch rejection.
+$digState = [pscustomobject]@{ imageSource = 'prebuilt'; prebuiltImagePrefix = 'ghcr.io/azebro'; imageTag = ''; webImageDigest = $wDigest; backendImageDigest = $bDigest }
+$digRerun = Resolve-ImageDeploymentConfig -SavedState $digState -BoundParams @{}
+Assert-Equal $digRerun.webImage "ghcr.io/azebro/excalidraw-web@$wDigest" 'digest bare rerun preserves digest'
+$digSkip = Resolve-ImageDeploymentConfig -SkipBuild -SavedState $digState -BoundParams @{ SkipBuild = $true }
+Assert-Equal $digSkip.backendImage "ghcr.io/azebro/excalidraw-backend@$bDigest" 'digest -SkipBuild reuses digest'
+$digToTag = Resolve-ImageDeploymentConfig -ImageTag 'v1.2.0' -SavedState $digState -BoundParams @{ ImageTag = 'v1.2.0' }
+Assert-Equal $digToTag.webImage 'ghcr.io/azebro/excalidraw-web:v1.2.0' 'digest->tag upgrade allowed without -SkipBuild'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SkipBuild -ImageTag 'v1.2.0' -SavedState $digState -BoundParams @{ SkipBuild = $true; ImageTag = 'v1.2.0' }
+} 'differs from saved tag/digests' 'SkipBuild rejects digest->tag switch'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SkipBuild -WebImageDigest $wDigest -BackendImageDigest $bDigest -SavedState $preState `
+        -BoundParams @{ SkipBuild = $true; WebImageDigest = $wDigest; BackendImageDigest = $bDigest }
+} 'differs from saved tag/digests' 'SkipBuild rejects tag->digest switch'
+
+# Real PSBoundParametersDictionary binding check (mirrors 2-deploy-infra.ps1 / deploy-all.ps1).
+function Invoke-ImageConfigWrapper {
+    param([switch]$UsePrebuiltImages, [string]$ImageTag = '', [AllowNull()]$SavedState = $null)
+    return Resolve-ImageDeploymentConfig -UsePrebuiltImages:$UsePrebuiltImages -ImageTag $ImageTag -SavedState $SavedState -BoundParams $PSBoundParameters
+}
+Assert-Throws {
+    Invoke-ImageConfigWrapper -UsePrebuiltImages:$false -SavedState $preState
+} 'differs from existing deployment mode' 'PSBoundParameters preserves explicit -UsePrebuiltImages:$false'
+$wrapTag = Invoke-ImageConfigWrapper -UsePrebuiltImages -ImageTag 'v2.0.0'
+Assert-Equal $wrapTag.backendImage 'ghcr.io/azebro/excalidraw-backend:v2.0.0' 'PSBoundParameters wrapper works'
+
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SavedState ([pscustomobject]@{ imageSource = 'bogus' }) -BoundParams @{}
+} 'Unknown imageSource' 'unknown imageSource rejected'
+Assert-Throws {
+    Resolve-ImageDeploymentConfig -SavedState ([pscustomobject]@{ imageSource = 'PREBUILT' }) -BoundParams @{}
+} 'Unknown imageSource' 'uppercase imageSource rejected'
+
 # Write-LocalJson deep serialization + restrictive file mode.
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-script-test-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $tmpDir | Out-Null

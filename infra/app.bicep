@@ -8,7 +8,7 @@
 param location string = resourceGroup().location
 param containerAppName string
 param environmentId string
-param registryLoginServer string
+param registryLoginServer string = ''
 param identityId string
 param identityClientId string
 param storageBlobEndpoint string
@@ -63,12 +63,14 @@ resource containerApp 'Microsoft.App/containerApps@2025-07-01' = {
         allowInsecure: false
         customDomains: customDomains
       }
-      registries: [
-        {
-          server: registryLoginServer
-          identity: identityId
-        }
-      ]
+      registries: empty(registryLoginServer)
+        ? []
+        : [
+            {
+              server: registryLoginServer
+              identity: identityId
+            }
+          ]
       secrets: [
         {
           name: 'entra-client-secret'

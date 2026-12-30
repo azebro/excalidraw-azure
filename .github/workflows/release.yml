@@ -1,0 +1,170 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-ref:
+    name: Validate Release Ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      owner_lower: ${{ steps.meta.outputs.owner_lower }}
+      version: ${{ steps.meta.outputs.version }}
+      web_tags: ${{ steps.meta.outputs.web_tags }}
+      backend_tags: ${{ steps.meta.outputs.backend_tags }}
+    steps:
+      - name: Validate ref and compute image tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          owner_lower=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          sha12="${SHA:0:12}"
+          sha_tag="sha-${sha12}"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+              echo "Invalid release tag '$REF_NAME' (expected semver like v1.0.0 or v1.0.0-rc.1)"
+              exit 1
+            fi
+            version="$REF_NAME"
+            web_tags=$(printf 'ghcr.io/%s/excalidraw-web:%s\nghcr.io/%s/excalidraw-web:%s' "$owner_lower" "$REF_NAME" "$owner_lower" "$sha_tag")
+            backend_tags=$(printf 'ghcr.io/%s/excalidraw-backend:%s\nghcr.io/%s/excalidraw-backend:%s' "$owner_lower" "$REF_NAME" "$owner_lower" "$sha_tag")
+          else
+            if [ "$REF" != "refs/heads/main" ]; then
+              echo "Manual release dispatch must run from refs/heads/main (got '$REF')"
+              exit 1
+            fi
+            version="$sha_tag"
+            web_tags="ghcr.io/${owner_lower}/excalidraw-web:${sha_tag}"
+            backend_tags="ghcr.io/${owner_lower}/excalidraw-backend:${sha_tag}"
+          fi
+
+          {
+            echo "owner_lower=${owner_lower}"
+            echo "version=${version}"
+            echo "web_tags<<EOF"
+            echo "${web_tags}"
+            echo "EOF"
+            echo "backend_tags<<EOF"
+            echo "${backend_tags}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate-ref
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: Publish GHCR Images & Attestations
+    needs: [validate-ref, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        id: build_backend
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ needs.validate-ref.outputs.backend_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.validate-ref.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Attest backend image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ needs.validate-ref.outputs.owner_lower }}/excalidraw-backend
+          subject-digest: ${{ steps.build_backend.outputs.digest }}
+          push-to-registry: true
+
+      - name: Build and push web image
+        id: build_web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: web
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=web
+          tags: ${{ needs.validate-ref.outputs.web_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.validate-ref.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Attest web image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ needs.validate-ref.outputs.owner_lower }}/excalidraw-web
+          subject-digest: ${{ steps.build_web.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write release summary
+        env:
+          OWNER_LOWER: ${{ needs.validate-ref.outputs.owner_lower }}
+          VERSION: ${{ needs.validate-ref.outputs.version }}
+          BACKEND_DIGEST: ${{ steps.build_backend.outputs.digest }}
+          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+        run: |
+          {
+            echo "### Published GHCR images (\`${VERSION}\`)"
+            echo ""
+            echo "| Image | Tag | Immutable digest |"
+            echo "|---|---|---|"
+            echo "| \`excalidraw-backend\` | \`ghcr.io/${OWNER_LOWER}/excalidraw-backend:${VERSION}\` | \`${BACKEND_DIGEST}\` |"
+            echo "| \`excalidraw-web\` | \`ghcr.io/${OWNER_LOWER}/excalidraw-web:${VERSION}\` | \`${WEB_DIGEST}\` |"
+            echo ""
+            echo "Verify provenance:"
+            echo "\`\`\`sh"
+            echo "gh attestation verify oci://ghcr.io/${OWNER_LOWER}/excalidraw-backend:${VERSION} --owner ${OWNER_LOWER}"
+            echo "gh attestation verify oci://ghcr.io/${OWNER_LOWER}/excalidraw-web:${VERSION} --owner ${OWNER_LOWER}"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"

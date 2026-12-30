@@ -11,10 +11,29 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$CustomDomain,
     [string[]]$AdditionalUsers = @(),
     [switch]$LocalDocker,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$UsePrebuiltImages,
+    [string]$ImageTag = "",
+    [string]$WebImageDigest = "",
+    [string]$BackendImageDigest = "",
+    [string]$PrebuiltImagePrefix = ""
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "common.ps1")
+
+# Fail fast on invalid image options before mutating Entra ID.
+$existingState = Read-LocalJson (Join-Path $PSScriptRoot "deploy-output.local.json")
+[void](Resolve-ImageDeploymentConfig `
+    -UsePrebuiltImages:$UsePrebuiltImages `
+    -ImageTag $ImageTag `
+    -WebImageDigest $WebImageDigest `
+    -BackendImageDigest $BackendImageDigest `
+    -PrebuiltImagePrefix $PrebuiltImagePrefix `
+    -LocalDocker:$LocalDocker `
+    -SkipBuild:$SkipBuild `
+    -SavedState $existingState `
+    -BoundParams $PSBoundParameters)
 
 $step1Params = @{
     SubscriptionId = $SubscriptionId
@@ -31,6 +50,11 @@ if ($PSBoundParameters.ContainsKey('Location')) { $step2Params.Location = $Locat
 if ($PSBoundParameters.ContainsKey('ResourceGroupName')) { $step2Params.ResourceGroupName = $ResourceGroupName }
 if ($LocalDocker) { $step2Params.LocalDocker = $true }
 if ($SkipBuild) { $step2Params.SkipBuild = $true }
+if ($PSBoundParameters.ContainsKey('UsePrebuiltImages')) { $step2Params.UsePrebuiltImages = $UsePrebuiltImages }
+if ($PSBoundParameters.ContainsKey('ImageTag')) { $step2Params.ImageTag = $ImageTag }
+if ($PSBoundParameters.ContainsKey('WebImageDigest')) { $step2Params.WebImageDigest = $WebImageDigest }
+if ($PSBoundParameters.ContainsKey('BackendImageDigest')) { $step2Params.BackendImageDigest = $BackendImageDigest }
+if ($PSBoundParameters.ContainsKey('PrebuiltImagePrefix')) { $step2Params.PrebuiltImagePrefix = $PrebuiltImagePrefix }
 
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot "2-deploy-infra.ps1") @step2Params

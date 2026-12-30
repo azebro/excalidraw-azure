@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   backend-infra-scripts:
@@ -68,8 +69,41 @@ jobs:
         env:
           AZURE_BICEP_CHECK_VERSION: "false"
         run: |
-          az bicep build --file infra/main.bicep --stdout > /dev/null
-          az bicep build --file infra/app.bicep --stdout > /dev/null
+          set -euo pipefail
+          for tpl in infra/main.bicep infra/app.bicep infra/modules/acrPullRole.bicep; do
+            out="/tmp/$(basename "$tpl" .bicep).json"
+            err="/tmp/$(basename "$tpl" .bicep).err"
+            az bicep build --file "$tpl" --stdout > "$out" 2> "$err"
+            if [ -s "$err" ]; then
+              echo "Unexpected Bicep warning(s) in $tpl:"
+              cat "$err"
+              exit 1
+            fi
+          done
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const asList = (res) => (Array.isArray(res) ? res : Object.values(res));
+            const main = JSON.parse(fs.readFileSync("/tmp/main.json", "utf8"));
+            assert.equal(main.parameters.deployRegistry.type, "bool");
+            assert.equal(main.parameters.deployRegistry.defaultValue, true);
+            const mainRes = asList(main.resources);
+            const reg = mainRes.find((r) => r.name === "registry");
+            assert.ok(reg && reg.condition.includes("deployRegistry"), "registry deployment must be conditional on deployRegistry");
+            const idDep = mainRes.find((r) => r.name === "identity");
+            assert.ok(idDep, "identity deployment missing");
+            const idRes = asList(idDep.properties.template.resources);
+            const acrPull = idRes.find((r) => r.name === "acrPullRole");
+            assert.ok(acrPull && acrPull.condition.includes("registryName"), "acrPullRole must be conditional on registryName");
+            assert.ok(JSON.stringify(acrPull).includes("7f951dda-4ed3-4680-a7ca-43fe172d538d"), "AcrPull role GUID missing");
+            assert.ok(main.outputs.registryName.value.includes("deployRegistry"), "registryName output must be conditional on deployRegistry");
+            assert.ok(main.outputs.registryLoginServer.value.includes("deployRegistry"), "registryLoginServer output must be conditional on deployRegistry");
+            const app = JSON.parse(fs.readFileSync("/tmp/app.json", "utf8"));
+            assert.equal(app.parameters.registryLoginServer.defaultValue, "");
+            const ca = asList(app.resources).find((r) => r.type === "Microsoft.App/containerApps");
+            assert.ok(JSON.stringify(ca.properties.configuration.registries).includes("registryLoginServer"), "registries must be conditional on registryLoginServer");
+            console.log("Bicep structural assertions: OK");
+          '
 
       - name: Validate PowerShell deployment scripts
         run: pwsh -NoProfile -NonInteractive -File scripts/test-scripts.ps1
