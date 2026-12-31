@@ -327,3 +327,37 @@ Code review (before pushing PR):
 | 4 | Medium | `ci.yml` `cancel-in-progress` cancelled tag-triggered `verify` runs when invoked via `workflow_call` from `release.yml` | ✅ Fixed: added `&& !startsWith(github.ref, 'refs/tags/')` |
 | 5 | Medium | `BoundParams` used `[hashtable]` instead of `[System.Collections.IDictionary]`; missing `PSBoundParameters` wrapper and digest/empty-tag tests | ✅ Fixed in `scripts/common.ps1` and `scripts/test-scripts.ps1` |
 | 6 | Low | Use `\z` (not `$`) in prefix/tag/digest regexes, `-cin` for `imageSource`, hint paired digests if `sha256:` passed to `-ImageTag`, tighten semver regex, attest backend immediately after push, assert conditional `main.bicep` outputs, and align docs (`README.md`, `docs/deployment.md`) | ✅ Fixed |
+
+## Round 11 — Optional custom domain and Entra security group assignment (2026-12-30)
+
+Implemented GitHub Issue #4: optional `-CustomDomain` across scripts 1, 2,
+and `deploy-all.ps1` (with clean one-way upgrade from default ACA hostname to
+a custom domain), live custom-domain unbind guard for empty domains, and
+idempotent `-AdditionalGroups` assignment with security-enabled validation
+and actionable Entra ID P1/P2 error handling.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | `Invoke-Az` drops `stderr`, hiding Graph 400/403 license details from `Format-GroupAssignmentError` | ✅ Fixed: added `Invoke-AzRestWithOutput` (`$PSNativeCommandUseErrorActionPreference = $false`, captures `2>&1`) |
+| 2 | High | Skipping live `customDomains` check when `$CustomDomain` is empty could silently unbind a manually bound domain; `Resolve-CustomDomainBinding` rejected empty `$Domain` | ✅ Fixed: script 2 always runs `az containerapp list`; `Resolve-CustomDomainBinding` accepts `[AllowEmptyString()]` and throws if any domain is bound |
+| 3 | High | Non-security-enabled groups fail with HTTP 400 and would be misdiagnosed as a Free-tier license error | ✅ Fixed: queries `securityEnabled` for both GUID and display-name lookups; `Resolve-GroupLookupResult` rejects non-security-enabled groups and lists IDs on ambiguity |
+| 4 | High | Broad `400`/`403`/`group` heuristic in `Format-GroupAssignmentError` could mask real permission errors | ✅ Fixed: preserves raw error verbatim; distinguishes explicit license errors from generic 400/403 (mentions both Entra Free and permissions) |
+| 5 | High | `deploy-all.ps1` fail-fast validation must permit upgrading `'' -> domain` before Step 1 while blocking mismatches and unbound domain when Entra already has one | ✅ Fixed via `Resolve-CustomDomainConfig -SkipEntraCheck` |
+| 6 | High | Null `web.redirectUris` in script 2 or passing `--web-redirect-uris` with empty URI in script 1 | ✅ Fixed: filters blank URIs in script 2; omits `--web-redirect-uris` entirely in script 1 when `$redirectUri` is empty |
+| 7 | Medium | Parameter name `$Matches` collides with PowerShell automatic variable | ✅ Fixed: renamed to `$Groups` |
+| 8 | Medium | Single source of truth for `CustomDomain` + strict hostname validation (reject empty bound, IPv4, wildcards, ports, >63-char labels) | ✅ Fixed: removed `CustomDomain` from `$identityParams` in script 2; added `Resolve-NormalizedCustomDomain` and inherited `$state.customDomain` before default `$DisplayName` in script 1 |
+| 9 | Medium | Input trimming, pre-mutation resolution, case-insensitive dedup, and `@odata.nextLink` pagination safety | ✅ Fixed: trims/rejects blank entries, resolves all users/groups before POSTing, uses case-insensitive `HashSet`, validates `https://graph.microsoft.com/` nextLink host with 100-page cap, filters default app role |
+| 10 | Medium | `3-configure-custom-domain.ps1` should fail fast offline if `customDomain` is empty | ✅ Fixed before `Set-TargetSubscription` with copy-pasteable upgrade commands |
+| 11 | Low | UX labels, `[AllowNull()][AllowEmptyString()]` on helpers, and docs noting no nested groups | ✅ Fixed across scripts and docs |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Failed/typo'd custom-domain upgrade (`'' -> <domain>`) was persisted up-front in `scripts/2-deploy-infra.ps1` before Stage 3 succeeded | ✅ Fixed: keeps `$savedDomainForState` until Stage 3 succeeds, then persists `customDomain` |
+| 2 | Medium | `Resolve-CustomDomainConfig -SkipEntraCheck` skipped Entra/saved mismatch checks before Step 1 mutated Entra ID | ✅ Fixed: checks both `$entra -cne $effective` and `$saved -and -not $entra` under `-SkipEntraCheck`, with tests |
+| 3 | Medium | Group-assignment failure after creating the app/SP left `entra-app.local.json` unwritten (risking duplicate app on retry) | ✅ Fixed: persists `appId`/`servicePrincipalId` right after SP setup and checks `clientSecret` non-empty in script 2 |
+| 4 | Medium | `docs/architecture.md` still said `-CustomDomain` was mandatory on every run | ✅ Fixed |
+| 5 | Low | Duplicate assertion & missing edge-case tests in `test-scripts.ps1`, `-SubscriptionId <id>` missing in one error hint, null `$updatedState` interpolation in `deploy-all.ps1` | ✅ Fixed |

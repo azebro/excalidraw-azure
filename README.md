@@ -94,19 +94,28 @@ tag — `:latest` is rejected — or paired `-WebImageDigest` / `-BackendImageDi
 ./2-deploy-infra.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -UsePrebuiltImages -ImageTag v1.0.0
 ```
 
-Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain`,
-which runs all three and pauses for the DNS step (it also forwards
-`-AdditionalUsers`, `-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`,
-`-ImageTag`, `-WebImageDigest`, `-BackendImageDigest`, and
-`-PrebuiltImagePrefix`). The scripts work in PowerShell 7+ on Windows, Linux,
-and macOS (script 3 uses `Resolve-DnsName` on Windows and `dig` / `nslookup`
-on Linux/macOS). Script 1 and `deploy-all` require both values explicitly on
-every run. Script 2 can restore them from saved state for reruns; a fresh
-deployment (including `-NewDeployment`) needs explicit values. Switching
-between ACR and prebuilt GHCR modes requires `-NewDeployment`. State lives in
-gitignored `scripts/*.local.json` files (user-only ACL). The Entra client
-secret is the only secret, so keep a copy in a password manager. ACR build
-logs are saved to `scripts/logs/`.
+Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId` (omit
+`-CustomDomain` to deploy straight onto ACA's default
+`https://<app>.<env>.<region>.azurecontainerapps.io` hostname and skip DNS
+setup, or pass `-CustomDomain $customDomain` to bind one now or later).
+`deploy-all.ps1` also forwards `-AdditionalUsers`, `-AdditionalGroups`,
+`-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`, `-ImageTag`,
+`-WebImageDigest`, `-BackendImageDigest`, and `-PrebuiltImagePrefix`. The
+scripts work in PowerShell 7+ on Windows, Linux, and macOS (script 3 uses
+`Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1
+and `deploy-all` require `-SubscriptionId` explicitly on every run;
+`-CustomDomain` is optional. Script 2 can restore saved values for reruns; a
+fresh deployment (including `-NewDeployment`) requires `-SubscriptionId`.
+Switching between ACR and prebuilt GHCR modes requires `-NewDeployment`. State
+lives in gitignored `scripts/*.local.json` files (user-only ACL). The Entra
+client secret is the only secret, so keep a copy in a password manager. ACR
+build logs are saved to `scripts/logs/`.
+
+> **Group assignment note:** `-AdditionalGroups` accepts security-enabled
+> Entra group display names or object IDs and requires **Entra ID P1/P2**
+> (direct group members only — Entra does not support nested groups for
+> Enterprise Application assignment). On Entra ID Free tenants, assign
+> individual users with `-AdditionalUsers`.
 
 > Before DNS is set up, you can already sign in at the default
 > `https://<app>.<env>.<region>.azurecontainerapps.io` hostname printed by
@@ -136,7 +145,7 @@ logs are saved to `scripts/logs/`.
 |---|---|
 | Redeploy after code changes | `./2-deploy-infra.ps1` (ACR mode rebuilds; prebuilt mode upgrades with `-ImageTag vX.Y.Z`; keeps custom domain bound) |
 | Config-only redeploy | `./2-deploy-infra.ps1 -SkipBuild` |
-| Add a user | Invite them as a guest in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -AdditionalUsers user@example.com` |
+| Add a user or group | Invite guests in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -AdditionalUsers user@example.com` (or `-AdditionalGroups "Excalidraw Team"` on Entra ID P1/P2; direct members only) |
 | Rotate Entra secret (yearly; expiry in `entra-app.local.json`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
 | Update Excalidraw | Bump `EXCALIDRAW_REF` in `web/Dockerfile`, run the local E2E, redeploy |
 | Logs | `az containerapp logs show -g rg-excalidraw -n <app> --container backend --follow`, or Log Analytics `ContainerAppConsoleLogs_CL` |

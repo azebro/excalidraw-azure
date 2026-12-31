@@ -245,6 +245,83 @@ Assert-Throws {
     Resolve-ImageDeploymentConfig -SavedState ([pscustomobject]@{ imageSource = 'PREBUILT' }) -BoundParams @{}
 } 'Unknown imageSource' 'uppercase imageSource rejected'
 
+# Format-ODataStringLiteral & Test-GuidString
+Assert-Equal (Format-ODataStringLiteral -Value "Bob's Group") "Bob''s Group" 'OData escapes single quote'
+Assert-Equal (Format-ODataStringLiteral -Value '') '' 'OData empty string'
+Assert-Equal (Format-ODataStringLiteral -Value $null) '' 'OData null'
+Assert-Equal (Test-GuidString -Value '11111111-2222-3333-4444-555555555555') $true 'valid GUID lowercase'
+Assert-Equal (Test-GuidString -Value ' 11111111-2222-3333-4444-555555555555 ') $true 'valid GUID trimmed'
+Assert-Equal (Test-GuidString -Value 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE') $true 'valid GUID uppercase'
+Assert-Equal (Test-GuidString -Value 'Engineering Team') $false 'display name is not GUID'
+Assert-Equal (Test-GuidString -Value '') $false 'empty is not GUID'
+Assert-Equal (Test-GuidString -Value $null) $false 'null is not GUID'
+
+# Resolve-NormalizedCustomDomain & Resolve-CustomDomainConfig
+Assert-Equal (Resolve-NormalizedCustomDomain -CustomDomain '' -IsBound $false) '' 'unbound empty domain allowed'
+Assert-Equal (Resolve-NormalizedCustomDomain -CustomDomain '  Draw.Example.COM ' -IsBound $true) 'draw.example.com' 'domain trimmed and lowercased'
+foreach ($badDom in @('', '   ', 'https://draw.example.com', 'draw.example.com/app', 'draw.example.com:443', '*.example.com', '1.2.3.4', 'localhost', '.draw.example.com', 'draw.example.com.', 'draw..example.com', (('a' * 64) + '.example.com'))) {
+    Assert-Throws { Resolve-NormalizedCustomDomain -CustomDomain $badDom -IsBound $true } 'empty|Invalid -CustomDomain' "reject bad domain '$badDom'"
+}
+Assert-Equal (Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain '' -EntraDomain '' -HasBoundCustomDomain $false) '' 'fresh deploy without custom domain'
+Assert-Equal (Resolve-CustomDomainConfig -CustomDomain 'draw.example.com' -SavedDomain '' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $true) 'draw.example.com' 'fresh deploy with matching domain'
+Assert-Equal (Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain 'draw.example.com' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $false) 'draw.example.com' 'rerun inherits saved domain'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain 'other.example.com' -SavedDomain 'draw.example.com' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $true
+} 'differs from the existing deployment' 'reject conflicting custom domain'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain 'draw.example.com' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $true
+} 'cannot be empty' 'reject explicitly empty domain on existing stack'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain 'draw.example.com' -SavedDomain '' -EntraDomain '' -HasBoundCustomDomain $true
+} 'does not yet have a redirect URI' 'reject custom domain missing from Entra app'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain '' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $false
+} 'configures customDomain' 'reject missing domain when Entra has one'
+Assert-Equal (Resolve-CustomDomainConfig -CustomDomain 'draw.example.com' -SavedDomain '' -EntraDomain '' -HasBoundCustomDomain $true -SkipEntraCheck) 'draw.example.com' 'deploy-all allows upgrade before Step 1'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain '' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $false -SkipEntraCheck
+} 'already configures customDomain' 'deploy-all rejects unbound domain when Entra has one'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain 'other.example.com' -SavedDomain '' -EntraDomain 'draw.example.com' -HasBoundCustomDomain $true -SkipEntraCheck
+} 'Entra app redirect URI is for' 'deploy-all rejects conflicting Entra domain before Step 1'
+Assert-Throws {
+    Resolve-CustomDomainConfig -CustomDomain '' -SavedDomain 'draw.example.com' -EntraDomain '' -HasBoundCustomDomain $false -SkipEntraCheck
+} 'has no customDomain' 'deploy-all rejects saved domain missing from Entra before Step 1'
+
+# Resolve-CustomDomainBinding empty domain guard
+$emptyBind = Resolve-CustomDomainBinding -Domain '' -EnvironmentId $envId -CurrentDomains $null -ManagedCertificates @()
+Assert-Equal "$($emptyBind.name)|$($emptyBind.certificateId)" '|' 'empty domain with no live binding returns empty'
+$nullArrBind = Resolve-CustomDomainBinding -Domain '' -EnvironmentId $envId -CurrentDomains @($null) -ManagedCertificates @()
+Assert-Equal "$($nullArrBind.name)|$($nullArrBind.certificateId)" '|' 'empty domain with @($null) domains returns empty'
+Assert-Throws {
+    Resolve-CustomDomainBinding -Domain '' -EnvironmentId $envId `
+        -CurrentDomains @(@{ name = 'draw.example.com'; bindingType = 'SniEnabled'; certificateId = $certInEnv.id }) `
+        -ManagedCertificates @()
+} 'Refusing to redeploy and unbind' 'empty domain refuses to unbind live custom domain'
+
+# Resolve-GroupLookupResult
+$secGrp = [pscustomobject]@{ id = '11111111-1111-1111-1111-111111111111'; displayName = 'Team'; securityEnabled = $true }
+$secGrp2 = [pscustomobject]@{ id = '22222222-2222-2222-2222-222222222222'; displayName = 'Team'; securityEnabled = $true }
+$distGrp = [pscustomobject]@{ id = '33333333-3333-3333-3333-333333333333'; displayName = 'Mail'; securityEnabled = $false }
+$nullSecGrp = [pscustomobject]@{ id = '44444444-4444-4444-4444-444444444444'; displayName = 'Unknown'; securityEnabled = $null }
+Assert-Equal (Resolve-GroupLookupResult -Query 'Team' -Groups @($secGrp)) $secGrp.id 'single security-enabled group resolves'
+Assert-Throws { Resolve-GroupLookupResult -Query 'Missing' -Groups @() } 'not found' 'missing group rejected'
+Assert-Throws { Resolve-GroupLookupResult -Query 'Team' -Groups @($secGrp, $secGrp2) } '11111111-1111-1111-1111-111111111111' 'ambiguous group lists IDs'
+Assert-Throws { Resolve-GroupLookupResult -Query 'Mail' -Groups @($distGrp) } 'not security-enabled' 'non-security-enabled group rejected'
+Assert-Throws { Resolve-GroupLookupResult -Query 'Unknown' -Groups @($nullSecGrp) } 'not security-enabled' 'null securityEnabled group rejected'
+
+# Format-GroupAssignmentError
+$licErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError 'ERROR: Group-based assignment requires an Entra ID P1 license.'
+Assert-Equal ($licErr -match 'Entra ID P1 or P2' -and $licErr -match '-AdditionalUsers') $true 'license error recommends -AdditionalUsers'
+$genErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError 'ERROR: Authorization_RequestDenied: Insufficient privileges.'
+Assert-Equal ($genErr -match 'Authorization_RequestDenied' -and $genErr -match 'Entra ID Free' -and $genErr -match 'lacks permissions') $true 'generic 403 mentions both license and permissions'
+$badReqErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError 'ERROR: Request_BadRequest: Invalid request.'
+Assert-Equal ($badReqErr -match 'Request_BadRequest' -and $badReqErr -match 'Entra ID Free' -and $badReqErr -match 'lacks permissions') $true 'generic Request_BadRequest mentions both license and permissions'
+$emptyErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError $null
+Assert-Equal ($emptyErr -match 'no error details returned') $true 'null raw error handled cleanly'
+$otherErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError 'Network timeout (correlation 40312345)'
+Assert-Equal ($otherErr -match 'correlation 40312345' -and $otherErr -notmatch 'Entra ID Free') $true 'unrelated error with 403 substring does not falsely claim license issue'
+
 # Write-LocalJson deep serialization + restrictive file mode.
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-script-test-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
