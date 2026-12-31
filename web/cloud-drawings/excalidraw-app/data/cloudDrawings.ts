@@ -5,11 +5,39 @@
 
 const API = "/api/v2/me";
 const ACTIVE_KEY = "excalidraw-azure-active-drawing";
+const PENDING_KEEPALIVE_KEY = "excalidraw-azure-pending-keepalive";
 // Bumped after workspace changes so other tabs reload the workspace names.
 const WORKSPACES_REV_KEY = "excalidraw-azure-workspaces-rev";
 
 /** Max drawings per bulk-move request (backend MAX_BULK_MOVE). */
 const MOVE_BATCH = 50;
+
+/** Easy Auth logout endpoint. */
+export const LOGOUT_URL = "/.auth/logout?post_logout_redirect_uri=/";
+
+/**
+ * Max UTF-8 payload size sent with Fetch `keepalive: true` on tab hide/unload.
+ * Safely below the 64 KiB Fetch spec ceiling (leaving headroom for headers).
+ */
+export const KEEPALIVE_MAX_BYTES = 56 * 1024;
+
+export type CloudUser = {
+  id: string;
+  name: string;
+};
+
+/**
+ * Marker persisted synchronously before firing a `keepalive: true` PUT so a
+ * subsequent reload can safely adopt the new server ETag instead of showing a
+ * false 412 conflict against the user's own unload save.
+ */
+export type PendingKeepaliveSave = {
+  id: string;
+  baseEtag: string;
+  signature: string;
+  byteLength: number;
+  hash: string;
+};
 
 export type CloudDrawingInfo = {
   id: string;
@@ -114,6 +142,18 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
+export const getCurrentUser = async (): Promise<CloudUser> => {
+  const res = await request("");
+  const data = await res.json();
+  if (typeof data?.id !== "string" || !data.id.trim()) {
+    throw new CloudDrawingsError("Invalid user profile response.", 500);
+  }
+  return {
+    id: data.id.trim(),
+    name: typeof data?.name === "string" ? data.name.trim() : "",
+  };
+};
+
 export const listCloudDrawings = async (): Promise<CloudDrawingInfo[]> => {
   const res = await request("/drawings");
   return (await res.json()).drawings;
@@ -152,21 +192,128 @@ export const createCloudDrawing = async (
   return res.json();
 };
 
+/**
+ * Normalizes strong/weak quoted ETags (e.g. `W/"0x..."` or `"0x..."` -> `0x...`)
+ * so list responses and HTTP ETag headers compare consistently.
+ */
+export const normalizeEtag = (etag: string): string =>
+  etag.trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
+
+/**
+ * Fast synchronous 64-bit hex digest (dual 32-bit mixing: FNV-1a + Murmur
+ * constant) over UTF-8 bytes, used only to confirm that a server blob matches
+ * the exact payload sent via a `keepalive` PUT before unload (not a
+ * cryptographic check).
+ */
+const hashBytes = (bytes: Uint8Array): string => {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= b ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0)
+    .toString(16)
+    .padStart(8, "0")}`;
+};
+
+export const hashScenePayload = (
+  sceneJSON: string,
+): { byteLength: number; hash: string } => {
+  const bytes = new TextEncoder().encode(sceneJSON);
+  return { byteLength: bytes.byteLength, hash: hashBytes(bytes) };
+};
+
+/**
+ * Encodes `sceneJSON` once to UTF-8 and returns `{ byteLength, hash }` if it
+ * fits under `KEEPALIVE_MAX_BYTES`, or `null` otherwise. Short-circuits on
+ * UTF-16 `.length` so multi-megabyte scenes never allocate a `Uint8Array`.
+ */
+export const prepareKeepalivePayload = (
+  sceneJSON: string,
+): { byteLength: number; hash: string } | null => {
+  if (sceneJSON.length > KEEPALIVE_MAX_BYTES) {
+    return null;
+  }
+  const bytes = new TextEncoder().encode(sceneJSON);
+  if (bytes.byteLength > KEEPALIVE_MAX_BYTES) {
+    return null;
+  }
+  return { byteLength: bytes.byteLength, hash: hashBytes(bytes) };
+};
+
 /** etag "*" overwrites whatever is stored (used to resolve conflicts). */
 export const updateCloudDrawing = async (
   id: string,
   sceneJSON: string,
   etag: string,
-  name?: string,
+  opts?: {
+    name?: string;
+    keepalive?: boolean;
+    keepalivePayload?: { byteLength: number; hash: string };
+  },
 ): Promise<CloudDrawingInfo> => {
-  const res = await request(
-    `/drawings/${encodeURIComponent(id)}${withName(name)}`,
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "If-Match": etag },
-      body: sceneJSON,
-    },
-  );
+  const payload =
+    opts?.keepalivePayload ??
+    (opts?.keepalive ? prepareKeepalivePayload(sceneJSON) : null);
+  const useKeepalive = Boolean(opts?.keepalive && payload);
+  const path = `/drawings/${encodeURIComponent(id)}${withName(opts?.name)}`;
+  const baseInit: RequestInit = {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": etag },
+    body: sceneJSON,
+  };
+  let res: Response;
+  try {
+    res = await request(
+      path,
+      useKeepalive ? { ...baseInit, keepalive: true } : baseInit,
+    );
+  } catch (error) {
+    // The Fetch 64 KiB keepalive quota is shared across all in-flight
+    // keepalive requests. If a keepalive PUT fails while the page is still
+    // visible and online, retry once normally. Because `If-Match` is NOT
+    // idempotent after a dropped response (E1 -> E2), verify a 412 against
+    // the exact payload hash before treating it as a conflict.
+    const canRetryNormally =
+      useKeepalive &&
+      payload !== null &&
+      error instanceof CloudDrawingsError &&
+      error.status === 0 &&
+      typeof document !== "undefined" &&
+      !document.hidden &&
+      navigator.onLine;
+    if (!canRetryNormally) {
+      throw error;
+    }
+    try {
+      res = await request(path, baseInit);
+    } catch (retryError) {
+      if (retryError instanceof CloudDrawingsError && retryError.isConflict) {
+        const fetched = await getCloudDrawing(id).catch(() => null);
+        if (fetched) {
+          const text = await fetched.blob.text();
+          const actual = hashScenePayload(text);
+          if (
+            actual.byteLength === payload.byteLength &&
+            actual.hash === payload.hash
+          ) {
+            return {
+              id,
+              name: fetched.name,
+              updatedAt: new Date().toISOString(),
+              size: actual.byteLength,
+              etag: fetched.etag,
+            };
+          }
+        }
+      }
+      throw retryError;
+    }
+  }
   return res.json();
 };
 
@@ -314,4 +461,63 @@ export const saveActiveCloudDrawing = (active: ActiveCloudDrawing | null) => {
       localStorage.removeItem(ACTIVE_KEY);
     }
   } catch {}
+};
+
+// --- pending keepalive save marker ------------------------------------------
+
+export const PENDING_KEEPALIVE_STORAGE_KEY = PENDING_KEEPALIVE_KEY;
+
+export const loadPendingKeepalive = (): PendingKeepaliveSave | null => {
+  try {
+    const raw = localStorage.getItem(PENDING_KEEPALIVE_KEY);
+    const data = raw ? JSON.parse(raw) : null;
+    if (
+      typeof data?.id !== "string" ||
+      typeof data?.baseEtag !== "string" ||
+      typeof data?.signature !== "string" ||
+      !Number.isSafeInteger(data?.byteLength) ||
+      data.byteLength < 0 ||
+      typeof data?.hash !== "string"
+    ) {
+      return null;
+    }
+    return {
+      id: data.id,
+      baseEtag: data.baseEtag,
+      signature: data.signature,
+      byteLength: data.byteLength,
+      hash: data.hash,
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const savePendingKeepalive = (pending: PendingKeepaliveSave | null) => {
+  try {
+    if (pending) {
+      localStorage.setItem(PENDING_KEEPALIVE_KEY, JSON.stringify(pending));
+    } else {
+      localStorage.removeItem(PENDING_KEEPALIVE_KEY);
+    }
+  } catch {}
+};
+
+/**
+ * Clears the pending keepalive marker only when it belongs to `id` (and
+ * matches `baseEtag` when provided), avoiding wiping an unrelated tab's
+ * unreconciled unload marker.
+ */
+export const clearPendingKeepaliveIf = (id: string, baseEtag?: string) => {
+  const existing = loadPendingKeepalive();
+  if (!existing || existing.id !== id) {
+    return;
+  }
+  if (
+    baseEtag !== undefined &&
+    normalizeEtag(existing.baseEtag) !== normalizeEtag(baseEtag)
+  ) {
+    return;
+  }
+  savePendingKeepalive(null);
 };

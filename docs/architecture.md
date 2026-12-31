@@ -79,7 +79,12 @@ they depend on changes:
   is that the app has no offline mode.
 - **My drawings:** the files under `web/cloud-drawings/excalidraw-app/`
   are copied into the source tree, and `app-integration.patch` (applied
-  with `git apply`) mounts them in `App.tsx` and `AppMainMenu.tsx`. See
+  with `git apply`) mounts them in `App.tsx` and `AppMainMenu.tsx`.
+  `components/CloudDrawings.tsx` is a thin public barrel/orchestrator over
+  focused modules in `components/cloud-drawings/` (atoms, icons, helpers,
+  `useCloudAutosave`, `CloudDrawingsTrigger`, `ActiveDrawingBanner`,
+  `WorkspacesManager`, and `CloudDrawingsDialog`), keeping
+  `app-integration.patch` minimal. See
   [My drawings](#my-drawings-per-user-cloud-library).
 
 ### Why one backend process for collab + storage
@@ -146,8 +151,25 @@ top right, or from **Menu → My drawings**.
 - **Save to My drawings** creates a drawing from the current canvas. From
   then on the canvas is *linked* to it, and changes **autosave** about 2 s
   after you stop editing (at most every 10 s while you keep editing). Saves
-  are also flushed when the tab is hidden. The button shows `Saving…`,
-  `Saved`, `Not saved` (retries automatically) or `Conflict`.
+  are also flushed when the tab is hidden or unloaded (using
+  `fetch(..., { keepalive: true })` for scenes up to 56 KiB, with a
+  `localStorage` pending marker + payload hash check on startup so a
+  landed keepalive save adopts its new ETag cleanly instead of causing a
+  false `412` conflict). The top-right button shows `Saving…`, `Saved`,
+  `Not saved` (retries automatically) or `Conflict`, and **Menu → My
+  drawings** surfaces the same status for mobile viewports where the
+  top-right button is hidden.
+- **Account & sign-out:** the My drawings dialog header and main menu
+  display the signed-in user's name from `GET /api/v2/me` (gracefully
+  falling back to `Signed in` if unavailable or empty). Clicking **Sign
+  out** flushes pending autosave edits (or prompts if edits cannot be
+  saved or the canvas is unlinked), resets the in-memory canvas and title,
+  and clears `excalidraw`, `excalidraw-state`,
+  `excalidraw-azure-active-drawing`, and `excalidraw-azure-pending-keepalive` from `localStorage` so a
+  subsequent user on a shared browser does not inherit the previous
+  user's drawing, then navigates to
+  `/.auth/logout?post_logout_redirect_uri=/`. (Any cached image blobs in
+  IndexedDB become unreferenced once the scene is cleared.)
 - **Open** loads a saved drawing into the canvas, in any browser where the
   same user signs in. The link survives reloads.
 - **Conflicts:** every save sends the ETag this tab last saw in

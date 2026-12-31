@@ -361,3 +361,45 @@ Code review (before pushing PR):
 | 3 | Medium | Group-assignment failure after creating the app/SP left `entra-app.local.json` unwritten (risking duplicate app on retry) | ✅ Fixed: persists `appId`/`servicePrincipalId` right after SP setup and checks `clientSecret` non-empty in script 2 |
 | 4 | Medium | `docs/architecture.md` still said `-CustomDomain` was mandatory on every run | ✅ Fixed |
 | 5 | Low | Duplicate assertion & missing edge-case tests in `test-scripts.ps1`, `-SubscriptionId <id>` missing in one error hint, null `$updatedState` interpolation in `deploy-all.ps1` | ✅ Fixed |
+
+## Round 12 — Modularize CloudDrawings frontend, user badge, sign-out, and keepalive flush (2026-12-31)
+
+Implemented GitHub Issue #5: split the 2,000-line `CloudDrawings.tsx` into
+focused modules under `web/cloud-drawings/excalidraw-app/components/cloud-drawings/`
+(leaving `app-integration.patch` untouched), added `GET /api/v2/me` user
+display and safe **Sign out** in both the dialog header and Main Menu,
+surfaced autosave status in `CloudDrawingsMenuItem` for mobile viewports,
+and added the ExcaliDash-inspired `fetch(..., { keepalive: true })` flush
+for small scenes (≤ 56 KiB UTF-8) with startup ETag reconciliation.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | `keepalive: true` PUT completing after unload advances server ETag while `localStorage` keeps `baseEtag`, causing a false `412 Conflict` on next load | ✅ Fixed: persists `excalidraw-azure-pending-keepalive` (`id`, `baseEtag`, `signature`, `byteLength`, `hash`) before firing keepalive PUT and reconciles via payload hash on startup |
+| 2 | High | Sign-out cleared only `ACTIVE_CLOUD_DRAWING_STORAGE_KEY`, leaving `excalidraw` / `excalidraw-state` in `localStorage` on shared browsers (and upstream unload flush can re-write the in-memory scene) | ✅ Fixed: resets in-memory scene and clears `excalidraw` / `excalidraw-state` after flush/confirm, before navigating to `/.auth/logout` |
+| 3 | High | Placing JSX SVG icons in `.ts` (`cloudDrawingsAtoms.ts`) breaks `tsc`/Vite | ✅ Fixed: extracted icons to `cloudDrawingsIcons.tsx` and helpers to `cloudDrawingsHelpers.ts` |
+| 4 | High | `beforeunload` queued extra re-saves when only `savingRef` was active, `finally` dropped `keepalive: true` on queued saves, and shared 64 KiB keepalive quota rejection delayed saves 15s | ✅ Fixed: guarded `saveNow({ keepalive: true })` on `timerRef.current !== null`, added `resaveKeepaliveRef`, and added visible-online non-keepalive retry fallback |
+| 5 | Medium | Unconditional `new TextEncoder().encode(sceneJSON)` allocates multi-MB buffers on unload for large scenes | ✅ Fixed: short-circuits on `sceneJSON.length > KEEPALIVE_MAX_BYTES` before encoding |
+| 6 | Medium | Sign-out exception could wedge `signingOutRef`, dialog actions could race sign-out, `/api/v2/me` failure must not hide Sign out, and `signOutActionAtom` churned on renders | ✅ Fixed: `navigating` guard in `finally`, `effectiveBusy = busy \|\| signingOut`, always-rendered Sign out with `Signed in` fallback, stable `signOutRef` registration |
+| 7 | Medium | Narrow-width Main Menu / 375px mobile dialog layout risks clipping long status labels or UPNs; verify `MainMenu.Item` props/CSS | ✅ Fixed: verified `DropdownMenuItem.tsx` / `DropdownMenu.scss`, added flex/ellipsis rules, and tested at `375×812` |
+| 8 | Medium | Bare `visibilitychange` E2E test cannot distinguish `keepalive: true` from existing flush or verify reload reconciliation | ✅ Fixed: instrumented `window.fetch` in `e2e/drawings.mjs` sections 19–20 to assert `keepalive` boolean, reload reconciliation, genuine conflict detection, and sign-out cleanup |
+| 9 | Low | `getCurrentUser()` should validate `id` and trim `name`; collapse `updateCloudDrawing` optional params into `opts` | ✅ Fixed in `data/cloudDrawings.ts` |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Startup keepalive reconciliation `GET` ran without holding `savingRef.current`, allowing concurrent `saveNow()` to hit a false `412` and leave `blockedRef.current = true` stuck in `conflict` | ✅ Fixed: holds `savingRef.current` across startup reconciliation and drains queued `resaveRef` / `resaveKeepaliveRef` afterward |
+| 2 | Medium | `saveNow()`, `detach()`, `markBaseline()`, and `resolveConflict()` called `savePendingKeepalive(null)` unconditionally, risking wiping another tab's unreconciled marker | ✅ Fixed: added `clearPendingKeepaliveIf(id, baseEtag?)` and retained markers across transient network errors (`status === 0`) |
+| 3 | Medium | `CloudDrawingsMenuItem` fallback when `signOutAction === null` navigated to `LOGOUT_URL` without clearing `excalidraw` / `excalidraw-state` | ✅ Fixed: disabled Main Menu Sign out while `!signOutAction` so sign-out always runs the full flush + reset + cleanup path |
+| 4 | Medium | `appState.name` could be re-written into `excalidraw-state` on sign-out unload, and E2E didn't assert `excalidraw-state` | ✅ Fixed: resets `appState: { name: DEFAULT_NAME }` before removing `localStorage` keys and asserts `excalidraw-state` in `e2e/drawings.mjs` 20b/20c |
+| 5 | Medium | `updateCloudDrawing` fallback retry comment inaccurately claimed `If-Match` is idempotent; a dropped keepalive response followed by retry returns `412` | ✅ Fixed: updated comment and verifies a retry `412` against the exact payload hash before throwing `412` |
+| 6 | Low | `normalizeEtag` didn't strip whitespace or weak `W/` prefix | ✅ Fixed: shared `normalizeEtag` helper in `cloudDrawings.ts` |
+| 7 | Low | Startup reconciliation permanently skipped if `isLoading` was true at `1500ms` | ✅ Fixed: bounded retry loop (up to 10 × 500ms) |
+| 8 | Low | `TextEncoder().encode()` ran up to 3× per keepalive flush; hash comment inaccurately described `h2` as pure FNV-1a | ✅ Fixed: added `prepareKeepalivePayload()` (single encode, passed via `opts.keepalivePayload`) and corrected comment |
+| 9 | Low | Long `"Empty - not saved"` menu status could crowd a narrow Main Menu | ✅ Fixed: allowed `.CloudDrawingsMenuItem__status` to shrink and truncate with ellipsis |
+| 10 | Low | `void props.onSignOut()` could swallow an unexpected rejection silently | ✅ Fixed: added `catch` toast in `signOut()` |
+| 11 | Low | Fixed `waitForTimeout(3000)` in E2E reload reconciliation and missing multi-byte UTF-8 threshold test | ✅ Fixed: switched to `waitForFunction` on `excalidraw-azure-pending-keepalive === null` and added `Keepalive UTF8` (25,000 CJK chars = 75,000 bytes) test |
+| 12 | Low | `loadPendingKeepalive()` didn't check `Number.isSafeInteger(byteLength) && byteLength >= 0`; `useCloudAutosave.ts` (>1,000 lines) is a future split candidate | ✅ Fixed integer check; 📝 future split noted |
+| 13 | Low | Pre-existing minor nits (`decodeURIComponent` in `e2e/proxy.mjs`, trigger tooltip on `empty`, `blob.text()` round-trip, `FilledButton` aria-disabled styling) | 📝 Accepted as pre-existing / non-blocking |
