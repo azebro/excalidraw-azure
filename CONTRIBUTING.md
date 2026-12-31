@@ -18,8 +18,9 @@ Run the relevant checks before opening a pull request:
 npm --prefix backend ci
 npm --prefix backend test
 
-# Backend integration test against local Azurite (pinned in backend/devDependencies)
-./backend/node_modules/.bin/azurite-blob --location .azurite --silent
+# Backend integration test against local Azurite (pinned in backend/devDependencies;
+# enable Blob versioning to match infra/modules/storage.bicep)
+./backend/node_modules/.bin/azurite-blob --location .azurite --silent --accountConfigAsJson '{"isBlobVersioningEnabled":true}'
 # In another shell:
 AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;" \
   node backend/test/azurite.integration.mjs

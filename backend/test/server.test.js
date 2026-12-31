@@ -5,7 +5,13 @@ import http from "node:http";
 import { Readable } from "node:stream";
 import { startServer, loadConfig } from "../src/server.js";
 import { createApiHandler, UploadBudget } from "../src/api.js";
-import { createMemoryStore, streamToBuffer } from "../src/blobStore.js";
+import {
+  compareVersionIdsDesc,
+  createBlobStoreFromContainer,
+  createMemoryStore,
+  normalizeVersionIdKey,
+  streamToBuffer,
+} from "../src/blobStore.js";
 
 const quiet = { log() {}, warn() {}, error() {} };
 let app;
@@ -559,6 +565,515 @@ test("drawings: users are isolated from each other", async () => {
   const list = await (await fetch(`${base}/api/v2/me/drawings`, { headers: as(BOB) })).json();
   assert.deepEqual(list.drawings, []);
   assert.equal((await fetch(url, { headers: as(ALICE) })).status, 200);
+});
+
+// --- version history & trash restore ------------------------------------------
+
+test("versions: list, cap at 50, read, restore preserves history and current name", async () => {
+  await withServer(async (call) => {
+    const d1 = (await call(ALICE, "POST", "/me/drawings?name=Draft", scene(1))).body;
+    const d2 = (await call(ALICE, "PUT", `/me/drawings/${d1.id}`, scene(2), { "if-match": d1.etag })).body;
+    const renamed = (
+      await call(ALICE, "PATCH", `/me/drawings/${d1.id}`, { name: "Renamed" }, { "if-match": d2.etag })
+    ).body;
+    const d3 = (await call(ALICE, "PUT", `/me/drawings/${d1.id}`, scene(3), { "if-match": renamed.etag })).body;
+
+    // List versions newest-first (with trailing slash parity).
+    const listed = await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/`);
+    assert.equal(listed.status, 200);
+    const { versions } = listed.body;
+    assert.equal(versions.length, 4);
+    assert.equal(versions[0].isCurrentVersion, true);
+    assert.equal(versions[0].name, "Renamed");
+    assert.equal(versions[3].isCurrentVersion, false);
+    assert.equal(versions[3].name, "Draft");
+    for (let i = 1; i < versions.length; i++) {
+      assert.equal(versions[i].isCurrentVersion, false);
+      assert.ok(compareVersionIdsDesc(versions[i - 1].versionId, versions[i].versionId) <= 0);
+    }
+
+    // Read oldest version with metadata & version headers.
+    const oldestId = versions[3].versionId;
+    const oldRes = await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}`);
+    assert.equal(oldRes.status, 200);
+    assert.deepEqual(oldRes.body, JSON.parse(scene(1)));
+    assert.equal(decodeURIComponent(oldRes.headers.get("x-drawing-name")), "Draft");
+    assert.equal(oldRes.headers.get("x-drawing-version-id"), oldestId);
+    assert.equal(oldRes.headers.get("cache-control"), "no-store");
+
+    // Validation: missing version, malformed versionId, invalid calendar date.
+    const missingVid = "2020-01-01T00:00:00.0000000Z";
+    const missingRes = await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/${encodeURIComponent(missingVid)}`);
+    assert.equal(missingRes.status, 404);
+    assert.equal(missingRes.body.error, "Version not found");
+
+    assert.equal((await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/%2E%2E`)).status, 404);
+    for (const bad of ["not-a-timestamp", "a%2Fb", "2026-01-01T00%00:00:00Z", "2026-02-30T00:00:00Z", "2026-99-99T99:99:99Z", "2026-01-01T00:00:00.00000000Z"]) {
+      const badRes = await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/${bad}`);
+      assert.equal(badRes.status, 400, `expected 400 for versionId=${bad}`);
+    }
+
+    // Cross-user isolation on versions.
+    assert.equal((await call(BOB, "GET", `/me/drawings/${d1.id}/versions`)).status, 404);
+    assert.equal((await call(BOB, "GET", `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}`)).status, 404);
+    assert.equal(
+      (await call(BOB, "POST", `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}/restore`)).status,
+      404,
+    );
+
+    // Stale If-Match -> 412 fast-fail before overwriting.
+    const conflictRes = await call(
+      ALICE,
+      "POST",
+      `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}/restore`,
+      undefined,
+      { "if-match": d1.etag },
+    );
+    assert.equal(conflictRes.status, 412);
+
+    // Valid restore creates a new current version, preserves history & current name.
+    const restored = await call(
+      ALICE,
+      "POST",
+      `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}/restore`,
+      undefined,
+      { "if-match": d3.etag },
+    );
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.name, "Renamed");
+    assert.equal(restored.headers.get("etag"), restored.body.etag);
+    assert.notEqual(restored.body.etag, d3.etag);
+    assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${d1.id}`)).body, JSON.parse(scene(1)));
+
+    const afterVersions = (await call(ALICE, "GET", `/me/drawings/${d1.id}/versions`)).body.versions;
+    assert.equal(afterVersions.length, 5);
+    assert.equal(afterVersions[0].isCurrentVersion, true);
+
+    // Wildcard If-Match restores cleanly too.
+    const latestPrev = afterVersions[1].versionId;
+    const wildcardRestore = await call(
+      ALICE,
+      "POST",
+      `/me/drawings/${d1.id}/versions/${encodeURIComponent(latestPrev)}/restore`,
+      undefined,
+      { "if-match": "*" },
+    );
+    assert.equal(wildcardRestore.status, 200);
+    assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${d1.id}`)).body, JSON.parse(scene(3)));
+
+    // Weak/unquoted If-Match matching current ETag is accepted and forwarded canonically.
+    const unquotedEtag = wildcardRestore.body.etag.replace(/"/g, "");
+    const weakRestore = await call(
+      ALICE,
+      "POST",
+      `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}/restore`,
+      undefined,
+      { "if-match": `W/"${unquotedEtag}"` },
+    );
+    assert.equal(weakRestore.status, 200);
+    assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${d1.id}`)).body, JSON.parse(scene(1)));
+
+    // Cap at 50 versions newest-first.
+    let etag = weakRestore.body.etag;
+    for (let i = 0; i < 55; i++) {
+      etag = (await call(ALICE, "PUT", `/me/drawings/${d1.id}`, scene(100 + i), { "if-match": etag })).body.etag;
+    }
+    const capped = (await call(ALICE, "GET", `/me/drawings/${d1.id}/versions`)).body.versions;
+    assert.equal(capped.length, 50);
+    assert.equal(capped[0].isCurrentVersion, true);
+
+    // Deleted drawing returns 404 for version listing/read/restore.
+    assert.equal((await call(ALICE, "DELETE", `/me/drawings/${d1.id}`)).status, 204);
+    assert.equal((await call(ALICE, "GET", `/me/drawings/${d1.id}/versions`)).status, 404);
+    assert.equal((await call(ALICE, "GET", `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}`)).status, 404);
+    assert.equal(
+      (await call(ALICE, "POST", `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldestId)}/restore`)).status,
+      404,
+    );
+  });
+});
+
+test("versions & trash: enforce drawing size limit and UploadBudget", async () => {
+  const store = createMemoryStore();
+  const big = JSON.stringify({ elements: [], pad: "x".repeat(400) });
+  const etag1 = await store.put(`users/${ALICE}/drawings/oversized`, Buffer.from(big), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Big") },
+  });
+  const etag2 = await store.put(`users/${ALICE}/drawings/oversized`, Buffer.from(scene(1)), {
+    ifMatch: etag1,
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Big") },
+  });
+  const { versions } = await store.listVersions(`users/${ALICE}/drawings/oversized`);
+  const oldBigId = versions[1].versionId;
+
+  await withServer(
+    async (call) => {
+      const r = await call(
+        ALICE,
+        "POST",
+        `/me/drawings/oversized/versions/${encodeURIComponent(oldBigId)}/restore`,
+        undefined,
+        { "if-match": etag2 },
+      );
+      assert.equal(r.status, 413);
+    },
+    { store, drawingLimitBytes: 200 },
+  );
+
+  // Restore from trash enforces size limit too.
+  await store.put(`users/${ALICE}/drawings/oversized`, Buffer.from(big), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Big") },
+  });
+  await store.delete(`users/${ALICE}/drawings/oversized`);
+  await withServer(
+    async (call) => {
+      assert.equal((await call(ALICE, "POST", "/me/trash/oversized/restore")).status, 413);
+    },
+    { store, drawingLimitBytes: 200 },
+  );
+
+  // UploadBudget exhaustion -> 503 + Retry-After: 2 for both restore routes.
+  const store2 = createMemoryStore();
+  const med = JSON.stringify({ elements: [], pad: "y".repeat(250) });
+  await store2.put(`users/${ALICE}/drawings/med`, Buffer.from(med), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Med") },
+  });
+  const medV1 = (await store2.listVersions(`users/${ALICE}/drawings/med`)).versions[0].versionId;
+  await store2.put(`users/${ALICE}/drawings/med`, Buffer.from(scene(1)), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Med") },
+  });
+  await withServer(
+    async (call) => {
+      const r = await call(ALICE, "POST", `/me/drawings/med/versions/${encodeURIComponent(medV1)}/restore`);
+      assert.equal(r.status, 503);
+      assert.equal(r.headers.get("retry-after"), "2");
+    },
+    { store: store2, drawingLimitBytes: 1000, uploadBudgetBytes: 100 },
+  );
+  await store2.put(`users/${ALICE}/drawings/med`, Buffer.from(med), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Med") },
+  });
+  await store2.delete(`users/${ALICE}/drawings/med`);
+  await withServer(
+    async (call) => {
+      const r = await call(ALICE, "POST", "/me/trash/med/restore");
+      assert.equal(r.status, 503);
+      assert.equal(r.headers.get("retry-after"), "2");
+    },
+    { store: store2, drawingLimitBytes: 1000, uploadBudgetBytes: 100 },
+  );
+});
+
+test("trash: list (null and non-null deletedAt), sorting, restore, 409, 404, isolation", async () => {
+  const store = createMemoryStore();
+  await withServer(
+    async (call) => {
+      const a = (await call(ALICE, "POST", "/me/drawings?name=VersionDemoted", scene(1))).body;
+      const b = (await call(ALICE, "POST", "/me/drawings?name=SoftDeleted", scene(2))).body;
+      const active = (await call(ALICE, "POST", "/me/drawings?name=StillActive", scene(3))).body;
+      assert.equal((await call(ALICE, "DELETE", `/me/drawings/${a.id}`)).status, 204);
+      store._markSoftDeleted(`users/${ALICE}/drawings/${b.id}`, new Date("2026-12-30T10:00:00.000Z"));
+
+      // Trash listing (with trailing slash).
+      const trashRes = await call(ALICE, "GET", "/me/trash/");
+      assert.equal(trashRes.status, 200);
+      assert.equal(trashRes.body.drawings.length, 2);
+      const itemA = trashRes.body.drawings.find((d) => d.id === a.id);
+      const itemB = trashRes.body.drawings.find((d) => d.id === b.id);
+      assert.equal(itemA.deletedAt, null);
+      assert.equal(itemB.deletedAt, "2026-12-30T10:00:00.000Z");
+      assert.equal(itemA.name, "VersionDemoted");
+      assert.equal(itemB.name, "SoftDeleted");
+      // VersionDemoted (updatedAt=now) sorts before SoftDeleted (deletedAt=2026-12-30).
+      assert.equal(trashRes.body.drawings[0].id, a.id);
+      assert.equal(trashRes.body.drawings[1].id, b.id);
+
+      // Cross-user isolation.
+      assert.deepEqual((await call(BOB, "GET", "/me/trash")).body.drawings, []);
+      assert.equal((await call(BOB, "POST", `/me/trash/${a.id}/restore`)).status, 404);
+
+      // Missing & already-active restore responses.
+      const missingRes = await call(ALICE, "POST", "/me/trash/missing-id/restore");
+      assert.equal(missingRes.status, 404);
+      assert.equal(missingRes.body.error, "Deleted drawing not found");
+      assert.equal((await call(ALICE, "POST", `/me/trash/${active.id}/restore`)).status, 409);
+
+      // Restore version-demoted drawing.
+      const rA = await call(ALICE, "POST", `/me/trash/${a.id}/restore`);
+      assert.equal(rA.status, 200);
+      assert.equal(rA.body.id, a.id);
+      assert.equal(rA.body.workspaceId, null);
+      assert.equal(rA.headers.get("etag"), rA.body.etag);
+      assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${a.id}`)).body, JSON.parse(scene(1)));
+      assert.equal((await call(ALICE, "POST", `/me/trash/${a.id}/restore`)).status, 409);
+
+      // Restore soft-deleted drawing.
+      const rB = await call(ALICE, "POST", `/me/trash/${b.id}/restore`);
+      assert.equal(rB.status, 200);
+      assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${b.id}`)).body, JSON.parse(scene(2)));
+      assert.deepEqual((await call(ALICE, "GET", "/me/trash")).body.drawings, []);
+    },
+    { store },
+  );
+});
+
+test("trash: restoring a drawing from a deleting workspace persists cleanup to Personal", async () => {
+  const inner = createMemoryStore();
+  let failId = "";
+  const store = {
+    ...inner,
+    async delete(name) {
+      if (failId && name.endsWith(`/${failId}`)) throw new Error("transient delete failure");
+      return inner.delete(name);
+    },
+  };
+  await withServer(
+    async (call) => {
+      const ws = (await call(ALICE, "POST", "/me/workspaces", { name: "Dying" })).body;
+      const d1 = (await call(ALICE, "POST", `/me/drawings?name=One&workspaceId=${ws.id}`, scene(1))).body;
+      const d2 = (await call(ALICE, "POST", `/me/drawings?name=Two&workspaceId=${ws.id}`, scene(2))).body;
+      failId = d2.id;
+      assert.equal((await call(ALICE, "DELETE", `/me/workspaces/${ws.id}?drawings=delete`)).status, 500);
+
+      // d1 was deleted while ws still has deleteMode: "delete" and assignment d1 -> ws.id.
+      const restored = await call(ALICE, "POST", `/me/trash/${d1.id}/restore`);
+      assert.equal(restored.status, 200);
+      assert.equal(restored.body.workspaceId, null);
+
+      // Retrying workspace deletion must finish deleting d2 WITHOUT re-deleting restored d1.
+      failId = "";
+      assert.equal((await call(ALICE, "DELETE", `/me/workspaces/${ws.id}?drawings=delete`)).status, 204);
+      const list = await drawingList(call, ALICE);
+      assert.deepEqual(
+        list.map((d) => [d.id, d.workspaceId]),
+        [[d1.id, null]],
+      );
+    },
+    { store },
+  );
+});
+
+test("trash: restoreDrawing serialises undelete + assignment cleanup with workspace delete", async () => {
+  const inner = createMemoryStore();
+  const events = [];
+  let gate = null;
+  const store = {
+    ...inner,
+    async undelete(name, opts) {
+      if (gate) {
+        const wait = gate;
+        gate = null;
+        events.push("restore:undeleting");
+        await wait;
+      }
+      const res = await inner.undelete(name, opts);
+      events.push("restore:undeleted");
+      return res;
+    },
+    async list(prefix) {
+      if (events.includes("restore:undeleting") && prefix.endsWith("/drawings/")) {
+        events.push("wsDelete:listed");
+      }
+      return inner.list(prefix);
+    },
+    async delete(name) {
+      if (name.includes("/drawings/")) events.push("wsDelete:delete");
+      return inner.delete(name);
+    },
+  };
+  await withServer(
+    async (call) => {
+      const ws = (await call(ALICE, "POST", "/me/workspaces", { name: "Race" })).body;
+      const d1 = (await call(ALICE, "POST", `/me/drawings?name=Racy&workspaceId=${ws.id}`, scene(1))).body;
+      // Simulate partial workspace delete leaving d1 deleted while assignment remains.
+      await inner.delete(`users/${ALICE}/drawings/${d1.id}`);
+      events.length = 0;
+      let release;
+      gate = new Promise((r) => (release = r));
+      const restoreReq = call(ALICE, "POST", `/me/trash/${d1.id}/restore`);
+      while (!events.includes("restore:undeleting")) await new Promise((r) => setTimeout(r, 5));
+      const wsDelReq = call(ALICE, "DELETE", `/me/workspaces/${ws.id}?drawings=delete`);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(events, ["restore:undeleting"], "workspace delete must wait for restore lock");
+      release();
+      const restored = await restoreReq;
+      assert.equal(restored.status, 200);
+      assert.equal(restored.body.workspaceId, ws.id);
+      const deleted = await wsDelReq;
+      assert.equal(deleted.status, 204);
+      assert.deepEqual(events.slice(0, 2), ["restore:undeleting", "restore:undeleted"]);
+    },
+    { store },
+  );
+});
+
+test("blobStore (mock Azure container): prefix filtering, fractional sort, and undelete branches", async () => {
+  assert.equal(normalizeVersionIdKey("2026-12-31T14:23:15Z"), "2026-12-31T14:23:15.0000000Z");
+  assert.equal(normalizeVersionIdKey("2026-12-31T14:23:15.9Z"), "2026-12-31T14:23:15.9000000Z");
+  assert.ok(compareVersionIdsDesc("2026-12-31T14:23:15.95Z", "2026-12-31T14:23:15.9Z") < 0);
+  assert.ok(compareVersionIdsDesc("2026-12-31T14:23:15.5Z", "2026-12-31T14:23:15Z") < 0);
+
+  // Prefix collision & fractional-second ordering in listVersions.
+  const entries = [
+    {
+      name: "users/u1/drawings/abc",
+      versionId: "2026-12-31T14:23:15Z",
+      isCurrentVersion: false,
+      deleted: false,
+      metadata: { name: "v0" },
+      properties: { contentLength: 10, lastModified: new Date("2026-12-31T14:23:15Z") },
+    },
+    {
+      name: "users/u1/drawings/abc",
+      versionId: "2026-12-31T14:23:15.9Z",
+      isCurrentVersion: false,
+      deleted: false,
+      metadata: { name: "v1" },
+      properties: { contentLength: 11, lastModified: new Date("2026-12-31T14:23:15Z") },
+    },
+    {
+      name: "users/u1/drawings/abc",
+      versionId: "2026-12-31T14:23:15.95Z",
+      isCurrentVersion: true,
+      deleted: false,
+      metadata: { name: "v2" },
+      properties: { contentLength: 12, lastModified: new Date("2026-12-31T14:23:15Z") },
+    },
+    {
+      name: "users/u1/drawings/abcdef",
+      versionId: "2026-12-31T15:00:00Z",
+      isCurrentVersion: true,
+      deleted: false,
+      metadata: { name: "other" },
+      properties: { contentLength: 99, lastModified: new Date("2026-12-31T15:00:00Z") },
+    },
+  ];
+  const makeContainer = (listItems, hooks = {}) => ({
+    async createIfNotExists() {},
+    async getProperties() {},
+    async *listBlobsFlat() {
+      for (const item of listItems) yield item;
+    },
+    getBlockBlobClient(name) {
+      return {
+        async undelete() {
+          hooks.undelete?.(name);
+        },
+        async getProperties() {
+          return hooks.getProperties?.(name);
+        },
+        async uploadData(data, opts) {
+          return hooks.uploadData?.(name, data, opts) ?? { etag: '"0xNEW"' };
+        },
+        withVersion(vid) {
+          return {
+            async download() {
+              return hooks.downloadVersion?.(name, vid);
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const storePrefix = createBlobStoreFromContainer(makeContainer(entries));
+  const lv = await storePrefix.listVersions("users/u1/drawings/abc");
+  assert.equal(lv.exists, true);
+  assert.deepEqual(
+    lv.versions.map((v) => v.versionId),
+    ["2026-12-31T14:23:15.95Z", "2026-12-31T14:23:15.9Z", "2026-12-31T14:23:15Z"],
+  );
+
+  // Branch A: deleted: true + versionId -> calls undelete(), downloads version, uploads current.
+  const callsA = [];
+  const storeA = createBlobStoreFromContainer(
+    makeContainer(
+      [
+        {
+          name: "users/u1/drawings/softv",
+          versionId: "2026-12-01T00:00:00.0000000Z",
+          isCurrentVersion: false,
+          deleted: true,
+          metadata: { name: "SoftV" },
+          properties: { contentLength: 2, lastModified: new Date("2026-12-01T00:00:00Z"), deletedOn: new Date("2026-12-15T00:00:00Z") },
+        },
+      ],
+      {
+        undelete: (n) => callsA.push(`undelete:${n}`),
+        downloadVersion: (n, v) => {
+          callsA.push(`download:${n}@${v}`);
+          return { contentLength: 2, readableStreamBody: Readable.from([Buffer.from("{}")]), etag: '"0x1"', metadata: { name: "SoftV" }, lastModified: new Date() };
+        },
+        uploadData: (n, data, opts) => {
+          callsA.push(`upload:${n}:${data.toString()}:${opts.conditions.ifNoneMatch}`);
+          return { etag: '"0xRESTORED"' };
+        },
+      },
+    ),
+  );
+  const resA = await storeA.undelete("users/u1/drawings/softv");
+  assert.equal(resA.etag, '"0xRESTORED"');
+  assert.deepEqual(callsA, [
+    "undelete:users/u1/drawings/softv",
+    "download:users/u1/drawings/softv@2026-12-01T00:00:00.0000000Z",
+    "upload:users/u1/drawings/softv:{}:*",
+  ]);
+
+  // Branch B: deleted: true + no versionId (soft-delete-only account) -> calls undelete() + getProperties().
+  const callsB = [];
+  const storeB = createBlobStoreFromContainer(
+    makeContainer(
+      [
+        {
+          name: "users/u1/drawings/softonly",
+          isCurrentVersion: false,
+          deleted: true,
+          metadata: { name: "SoftOnly" },
+          properties: { contentLength: 4, lastModified: new Date("2026-12-01T00:00:00Z"), deletedOn: new Date("2026-12-15T00:00:00Z") },
+        },
+      ],
+      {
+        undelete: (n) => callsB.push(`undelete:${n}`),
+        getProperties: (n) => {
+          callsB.push(`props:${n}`);
+          return { etag: '"0xPROP"', contentLength: 4, metadata: { name: "SoftOnly" }, lastModified: new Date("2026-12-01T00:00:00Z") };
+        },
+      },
+    ),
+  );
+  const resB = await storeB.undelete("users/u1/drawings/softonly");
+  assert.equal(resB.etag, '"0xPROP"');
+  assert.deepEqual(callsB, ["undelete:users/u1/drawings/softonly", "props:users/u1/drawings/softonly"]);
+
+  // Branch C: version purged between listBlobsFlat and openReadVersion -> returns null.
+  const storeC = createBlobStoreFromContainer(
+    makeContainer(
+      [
+        {
+          name: "users/u1/drawings/gone",
+          versionId: "2026-12-01T00:00:00.0000000Z",
+          isCurrentVersion: false,
+          deleted: false,
+          metadata: { name: "Gone" },
+          properties: { contentLength: 2, lastModified: new Date() },
+        },
+      ],
+      {
+        downloadVersion: () => {
+          const err = new Error("BlobNotFound");
+          err.statusCode = 404;
+          throw err;
+        },
+      },
+    ),
+  );
+  assert.equal(await storeC.undelete("users/u1/drawings/gone"), null);
 });
 
 test("drawings: validation and limits", async () => {

@@ -24,6 +24,7 @@ export const DrawingRow = ({
   onMove,
   onRename,
   onDuplicate,
+  onHistory,
   onDelete,
   onDragStart,
   onDragEnd,
@@ -40,6 +41,7 @@ export const DrawingRow = ({
   onMove: (ids: string[], workspaceId: string | null) => void;
   onRename: (drawing: CloudDrawingInfo, nextName: string) => void;
   onDuplicate: (drawing: CloudDrawingInfo) => void;
+  onHistory: (drawing: CloudDrawingInfo) => void;
   onDelete: (drawing: CloudDrawingInfo) => void;
   onDragStart: (ids: string[]) => void;
   onDragEnd: () => void;
@@ -199,6 +201,17 @@ export const DrawingRow = ({
           onClick={() => onDuplicate(drawing)}
         >
           Duplicate
+        </button>
+        <button
+          type="button"
+          className="CloudDrawingsDialog__item-action"
+          disabled={busy}
+          aria-label={`Version history for "${drawing.name}"`}
+          title={`Version history for "${drawing.name}"`}
+          data-testid="cloud-drawing-history"
+          onClick={() => onHistory(drawing)}
+        >
+          History
         </button>
         <button
           type="button"

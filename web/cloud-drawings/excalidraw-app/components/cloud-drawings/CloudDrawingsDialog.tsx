@@ -22,6 +22,8 @@ import {
 } from "./cloudDrawingsHelpers";
 import { userIcon } from "./cloudDrawingsIcons";
 import { DrawingRow } from "./DrawingRow";
+import { TrashView } from "./TrashView";
+import { VersionHistoryView } from "./VersionHistoryView";
 import { WorkspacesManager } from "./WorkspacesManager";
 
 import type { SaveState } from "./cloudDrawingsAtoms";
@@ -42,6 +44,7 @@ export const CloudDrawingsDialog = (props: {
   workspaces: Workspace[] | null;
   currentUser: CloudUser | null;
   signingOut: boolean;
+  darkMode: boolean;
   defaultName: string;
   onOpen: (info: CloudDrawingInfo) => Promise<boolean>;
   onSaveAsNew: (name: string, workspaceId: string | null) => Promise<void>;
@@ -52,6 +55,15 @@ export const CloudDrawingsDialog = (props: {
   ) => Promise<boolean>;
   onRename: (info: CloudDrawingInfo, name: string) => Promise<CloudDrawingInfo>;
   onDuplicate: (info: CloudDrawingInfo) => Promise<CloudDrawingInfo>;
+  onRestoreVersion: (
+    drawing: CloudDrawingInfo,
+    versionId: string,
+  ) => Promise<CloudDrawingInfo | null>;
+  onOpenVersionAsCopy: (
+    drawing: CloudDrawingInfo,
+    sceneText: string,
+    copyName: string,
+  ) => Promise<boolean>;
   onFlushActiveIfPending: () => Promise<boolean>;
   onDelete: (info: CloudDrawingInfo) => Promise<void>;
   onMove: (ids: string[], workspaceId: string | null) => Promise<MoveResult>;
@@ -96,7 +108,13 @@ export const CloudDrawingsDialog = (props: {
   const [importPlan, setImportPlan] = useState<ImportPlan | null>(null);
   const [newName, setNewName] = useState(props.defaultName);
   const [saveTarget, setSaveTarget] = useState(PERSONAL_VALUE);
-  const [view, setView] = useState<"drawings" | "workspaces">("drawings");
+  const [view, setView] = useState<
+    "drawings" | "workspaces" | "trash" | "history"
+  >("drawings");
+  const [historyDrawing, setHistoryDrawing] = useState<CloudDrawingInfo | null>(
+    null,
+  );
+  const [mutationInFlight, setMutationInFlight] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortOrder, setSortOrder] = useState<SortOrder>("updated");
   // Collapse state lives only as long as the dialog is open.
@@ -109,7 +127,8 @@ export const CloudDrawingsDialog = (props: {
   const [workspacesFailed, setWorkspacesFailed] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const escapeSuppressedRef = useRef(false);
-  const effectiveBusy = busy || signingOut || backupInFlight;
+  const effectiveBusy =
+    busy || signingOut || backupInFlight || mutationInFlight;
   // Without the workspace list, grouping would wrongly show every drawing
   // under Personal, so the list waits until it has loaded.
   const workspacesUnavailable = props.workspaces === null && workspacesFailed;
@@ -731,6 +750,12 @@ export const CloudDrawingsDialog = (props: {
                             }
                           })
                         }
+                        onHistory={(d) => {
+                          setError("");
+                          setNotice("");
+                          setHistoryDrawing(d);
+                          setView("history");
+                        }}
                         onDelete={(d) => {
                           if (
                             window.confirm(
@@ -767,9 +792,9 @@ export const CloudDrawingsDialog = (props: {
   return (
     <Dialog
       className="CloudDrawingsDialog"
-      size="regular"
+      size={view === "history" ? "wide" : "regular"}
       onCloseRequest={() => {
-        if (escapeSuppressedRef.current || backupInFlight) {
+        if (escapeSuppressedRef.current || backupInFlight || mutationInFlight) {
           return;
         }
         props.onClose();
@@ -813,79 +838,83 @@ export const CloudDrawingsDialog = (props: {
         </button>
       </div>
 
-      <p className="CloudDrawingsDialog__intro">
-        Drawings saved here are stored in your organisation's Azure storage,
-        visible only to you, and available from any browser you sign in from.
-        While a drawing is open, changes are saved automatically.
-      </p>
+      {view !== "history" && (
+        <>
+          <p className="CloudDrawingsDialog__intro">
+            Drawings saved here are stored in your organisation's Azure storage,
+            visible only to you, and available from any browser you sign in
+            from. While a drawing is open, changes are saved automatically.
+          </p>
 
-      {active && (
-        <ActiveDrawingBanner
-          active={active}
-          saveState={saveState}
-          workspaces={props.workspaces}
-          busy={effectiveBusy}
-          onResolveConflict={props.onResolveConflict}
-          onRetry={props.onRetry}
-          onDetach={props.onDetach}
-          onRefresh={refresh}
-          onClose={props.onClose}
-          run={run}
-        />
-      )}
+          {active && (
+            <ActiveDrawingBanner
+              active={active}
+              saveState={saveState}
+              workspaces={props.workspaces}
+              busy={effectiveBusy}
+              onResolveConflict={props.onResolveConflict}
+              onRetry={props.onRetry}
+              onDetach={props.onDetach}
+              onRefresh={refresh}
+              onClose={props.onClose}
+              run={run}
+            />
+          )}
 
-      <div className="CloudDrawingsDialog__save">
-        <div className="CloudDrawingsDialog__save-fields">
-          <TextField
-            label={active ? "Save a copy as" : "Save the current canvas as"}
-            value={newName}
-            onChange={setNewName}
-            placeholder={DEFAULT_NAME}
-            fullWidth
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !effectiveBusy) {
-                saveAsNew();
-              }
-            }}
-          />
-          <label className="CloudDrawingsDialog__save-target">
-            <span>in</span>
-            <select
-              value={effectiveSaveTarget}
-              disabled={effectiveBusy}
-              aria-label="Save in workspace"
-              onChange={(event) => setSaveTarget(event.target.value)}
-            >
-              <option value={PERSONAL_VALUE}>{PERSONAL}</option>
-              {targets.map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div className="CloudDrawingsDialog__save-buttons">
-          <FilledButton
-            size="large"
-            label={active ? "Save copy" : "Save to My drawings"}
-            onClick={saveAsNew}
-          />
-          <FilledButton
-            size="large"
-            variant="outlined"
-            label="New blank drawing"
-            onClick={() =>
-              !effectiveBusy &&
-              run(async () => {
-                if (await props.onStartBlank()) {
-                  props.onClose();
+          <div className="CloudDrawingsDialog__save">
+            <div className="CloudDrawingsDialog__save-fields">
+              <TextField
+                label={active ? "Save a copy as" : "Save the current canvas as"}
+                value={newName}
+                onChange={setNewName}
+                placeholder={DEFAULT_NAME}
+                fullWidth
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !effectiveBusy) {
+                    saveAsNew();
+                  }
+                }}
+              />
+              <label className="CloudDrawingsDialog__save-target">
+                <span>in</span>
+                <select
+                  value={effectiveSaveTarget}
+                  disabled={effectiveBusy}
+                  aria-label="Save in workspace"
+                  onChange={(event) => setSaveTarget(event.target.value)}
+                >
+                  <option value={PERSONAL_VALUE}>{PERSONAL}</option>
+                  {targets.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="CloudDrawingsDialog__save-buttons">
+              <FilledButton
+                size="large"
+                label={active ? "Save copy" : "Save to My drawings"}
+                onClick={saveAsNew}
+              />
+              <FilledButton
+                size="large"
+                variant="outlined"
+                label="New blank drawing"
+                onClick={() =>
+                  !effectiveBusy &&
+                  run(async () => {
+                    if (await props.onStartBlank()) {
+                      props.onClose();
+                    }
+                  })
                 }
-              })
-            }
-          />
-        </div>
-      </div>
+              />
+            </div>
+          </div>
+        </>
+      )}
 
       {error && (
         <div className="CloudDrawingsDialog__error" role="alert">
@@ -901,24 +930,88 @@ export const CloudDrawingsDialog = (props: {
 
       <div className="CloudDrawingsDialog__toolbar">
         <span className="CloudDrawingsDialog__toolbar-title">
-          {view === "drawings" ? "Drawings" : "Workspaces"}
+          {view === "history" && historyDrawing
+            ? `Version history: ${historyDrawing.name}`
+            : view === "trash"
+            ? "Recently deleted"
+            : view === "workspaces"
+            ? "Workspaces"
+            : "Drawings"}
         </span>
-        <button
-          type="button"
-          className="CloudDrawingsDialog__item-action"
-          disabled={effectiveBusy}
-          onClick={() => {
-            setConfirmDelete(null);
-            setView(view === "drawings" ? "workspaces" : "drawings");
-          }}
-        >
-          {view === "drawings" ? "Manage workspaces" : "Back to drawings"}
-        </button>
+        <div className="CloudDrawingsDialog__toolbar-tabs">
+          {view === "history" ? (
+            <button
+              type="button"
+              className="CloudDrawingsDialog__item-action"
+              disabled={effectiveBusy}
+              onClick={() => {
+                setError("");
+                setNotice("");
+                setHistoryDrawing(null);
+                setView("drawings");
+              }}
+            >
+              Back to drawings
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`CloudDrawingsDialog__item-action${
+                  view === "drawings"
+                    ? " CloudDrawingsDialog__item-action--active"
+                    : ""
+                }`}
+                disabled={effectiveBusy}
+                aria-pressed={view === "drawings"}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setView("drawings");
+                }}
+              >
+                Drawings
+              </button>
+              <button
+                type="button"
+                className={`CloudDrawingsDialog__item-action${
+                  view === "workspaces"
+                    ? " CloudDrawingsDialog__item-action--active"
+                    : ""
+                }`}
+                disabled={effectiveBusy}
+                aria-pressed={view === "workspaces"}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setView("workspaces");
+                }}
+              >
+                Workspaces
+              </button>
+              <button
+                type="button"
+                className={`CloudDrawingsDialog__item-action${
+                  view === "trash"
+                    ? " CloudDrawingsDialog__item-action--active"
+                    : ""
+                }`}
+                disabled={effectiveBusy}
+                aria-pressed={view === "trash"}
+                data-testid="cloud-drawings-tab-trash"
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setView("trash");
+                }}
+              >
+                Recently deleted
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {view === "drawings" ? (
         drawingsView
-      ) : (
+      ) : view === "workspaces" ? (
         <WorkspacesManager
           workspaces={workspaces}
           busy={effectiveBusy}
@@ -934,7 +1027,46 @@ export const CloudDrawingsDialog = (props: {
           onRefresh={refresh}
           run={run}
         />
-      )}
+      ) : view === "trash" ? (
+        <TrashView
+          busy={effectiveBusy}
+          onRestored={async () => {
+            await refresh();
+          }}
+          onMutationStateChange={setMutationInFlight}
+        />
+      ) : historyDrawing ? (
+        <VersionHistoryView
+          drawing={historyDrawing}
+          isActive={historyDrawing.id === active?.id}
+          busy={effectiveBusy}
+          darkMode={props.darkMode}
+          onRestoreVersion={async (drawing, versionId) => {
+            const updated = await props.onRestoreVersion(drawing, versionId);
+            if (updated) {
+              setHistoryDrawing((current) =>
+                current && current.id === updated.id
+                  ? { ...current, ...updated }
+                  : current,
+              );
+              await refresh();
+            }
+            return updated;
+          }}
+          onOpenAsCopy={async (drawing, sceneText, copyName) => {
+            const opened = await props.onOpenVersionAsCopy(
+              drawing,
+              sceneText,
+              copyName,
+            );
+            if (opened) {
+              props.onClose();
+            }
+            return opened;
+          }}
+          onMutationStateChange={setMutationInFlight}
+        />
+      ) : null}
     </Dialog>
   );
 };

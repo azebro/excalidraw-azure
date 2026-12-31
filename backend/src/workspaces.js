@@ -297,6 +297,29 @@ export function createWorkspaceService(store) {
     },
 
     /**
+     * Restores a deleted drawing and clears any stale or deleting workspace
+     * assignment under the same per-user lock, so a concurrent workspace
+     * delete retry cannot interleave and re-delete the restored drawing.
+     */
+    restoreDrawing(userId, drawingId, undeleteFn) {
+      return withUserLock(userId, async () => {
+        const restored = await undeleteFn();
+        if (!restored) return { restored: null, workspaceId: null };
+        const workspaceId = await casIndex(userId, (index) => {
+          const current = index.assignments[drawingId];
+          if (!current) return null;
+          const ws = findWorkspace(index, current);
+          if (!ws || ws.deleteMode) {
+            delete index.assignments[drawingId];
+            return null;
+          }
+          return current;
+        });
+        return { restored, workspaceId };
+      });
+    },
+
+    /**
      * Deletes a drawing and drops its assignment while holding the user's
      * lock, so a concurrent move either sees the drawing gone or commits
      * before it is deleted. Returns false if the drawing didn't exist.

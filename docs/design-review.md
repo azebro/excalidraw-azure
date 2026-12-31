@@ -454,3 +454,55 @@ Code review (before pushing PR):
 | 14 | Low | UI/a11y polish (`setNotice` after `refresh()`, `…and N more`, `role="status"`, row `aria-label`/`title`, cancel rename on Delete `onMouseDown`, NFC search, `760px` wrap breakpoint) | ✅ Fixed |
 | 15 | Low | `docs/architecture.md` `Future work` still listed `search` | ✅ Fixed |
 | 16 | Low | Regression tests for async destroy error, premature close, `assignNew` failure cleanup, lying CDH, aggregate ZIP cap, duplicate manifest path, dangling refs | ✅ Fixed |
+
+## Round 14 — In-app version history and trash restore (2026-12-31)
+
+Implemented GitHub Issue #7: extended `backend/src/blobStore.js` (Azure +
+in-memory store matching Blob versioning + soft-delete semantics),
+`workspaces.js` (`restoreDrawing` under `withUserLock`), and `api.js`
+(5 endpoints under `/api/v2/me` with strict calendar-validated `versionId`,
+normalized ETag fast-fail + canonical `If-Match`, `UploadBudget` reuse),
+added Azurite `--accountConfigAsJson '{"isBlobVersioningEnabled":true}'`
+in CI/docs, built modular frontend views (`versionHistoryHelpers.ts`,
+`VersionPreviewCanvas.tsx`, `VersionHistoryView.tsx`, `TrashView.tsx`,
+3-tab toolbar in `CloudDrawingsDialog.tsx`), added Vitest + backend +
+Azurite + E2E coverage (sections 25–27), and left
+`web/cloud-drawings/app-integration.patch` untouched.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `assignmentForRestore` must persist cleanup of stale/deleting workspace assignments, not just return `null` | ✅ Fixed: persists deletion inside `updateIndex` / `withUserLock` |
+| 2 | High | Active-drawing version restore: stale ETag after flush, conflict deadlock, and autosave race | ✅ Fixed in `useCloudAutosave.ts` (`restoreVersion` holds `savingRef`, picks post-flush or fresh ETag, reloads & clears `resaveRef`) |
+| 3 | High | `deletedAt` nullability mismatch between `createMemoryStore()` and real Azure/Azurite versioned deletes | ✅ Fixed: `deletedAt: string | null`, memory store demotes with `deleted: false, deletedAt: null`, `TrashView` falls back to `Last edited` |
+| 4 | High | "Open as new copy" double `confirmLeavingCanvas()` prompt and deleting-workspace `409` | ✅ Fixed: single confirm, checks active non-deleting workspace, loads blob directly |
+| 5 | High | `VersionPreviewCanvas` passing raw `JSON.parse` to `exportToCanvas` without `restore()` or error fallback | ✅ Fixed: validates & runs `restoreElements`/`restoreAppState`, handles errors, zeroes canvas on cleanup |
+| 6 | High | Unbounded memory in `listDeleted` & `listVersions` and eager Trash fetch | ✅ Fixed: single-pass O(distinct blobs) `listDeleted`, bounded top-50 `listVersions`, lazy Trash fetch on tab open |
+| 7 | Medium | `VERSION_ID_RE` accepted invalid calendar dates; lexicographical sorting broke on varying fractional digits | ✅ Fixed: `Date.UTC` round-trip check in `parseVersionId` + `normalizeVersionIdKey` |
+| 8 | Medium | Restore/undelete edge cases (normalized `If-Match`, null guard on expiring version, memory-store `readBuffer`, testing `client.undelete()`) | ✅ Fixed + mocked Azure container unit tests |
+| 9 | Medium | CI Vitest file list hardcoded; E2E Trash must locate drawing by ID | ✅ Fixed in `.github/workflows/ci.yml` and `e2e/drawings.mjs` |
+| 10 | Medium | Generic 404 rewritten to `"The drawing no longer exists."` | ✅ Fixed: returns `"Version not found"` / `"Deleted drawing not found"` |
+| 11 | Medium | `AbortError` can reject `res.text()`; list requests need cancellation too | ✅ Fixed in `data/cloudDrawings.ts` and views |
+| 12 | Medium | Dialog vertical budget, close guard during mutation, disable Restore on current version, mobile check | ✅ Fixed: hides intro/save form in History, `size="wide"`, blocks close during `mutationInFlight`, E2E 375×812 |
+| 13 | Low | Redundant `exists()` + `listVersions()` round-trip | ✅ Fixed: `listVersions` returns `{ exists, versions }` |
+| 14 | Low | Trailing-slash parity on collection routes and `X-Drawing-Name` hygiene | ✅ Fixed |
+| 15 | Low | Retention & workspace copy accuracy (`at least 30 days`) | ✅ Fixed |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `restoreTrashDrawing` ran `store.undelete` outside `withUserLock`, risking re-deletion by a concurrent workspace delete retry | ✅ Fixed: added `workspaces.restoreDrawing(userId, id, undeleteFn)` under `withUserLock` + gated concurrency test |
+| 2 | High | `VersionHistoryView` burst toggle `|| group.older.some(...)` prevented collapsing the burst containing the selected version | ✅ Fixed: auto-expands initial burst in load effect instead of overriding toggle + E2E collapse/re-expand check |
+| 3 | Medium | Partial-failure state desync and dropped `resaveRef` in `restoreVersion` if reload fails after server restore succeeds | ✅ Fixed: surfaces conflict/toast on reload failure and drains `resaveRef` when restore failed before commit |
+| 4 | Medium | `openVersionAsCopy` created server copy before validating/loading `sceneText` | ✅ Fixed: runs `loadFromBlob` before `createCloudDrawing` |
+| 5 | Medium | `restoreDrawingVersion` passed unnormalized `If-Match` to Azure Blob Storage | ✅ Fixed: forwards canonical `current.etag` (or `"*"`) + unit test |
+| 6 | Medium | `undelete` called `client.undelete()` before checking `drawingLimitBytes` | ✅ Fixed: added `assertAllowed(contentLength)` guard before `client.undelete()` |
+| 7 | Medium | Docs drift (`docs/architecture.md` `Future work` still listed `version history`; `CONTRIBUTING.md` omitted Azurite versioning flag) | ✅ Fixed |
+| 8 | Low | `TrashView` dropped keyboard focus when a restored row unmounted | ✅ Fixed: focuses `role="status"` notice after restore |
+| 9 | Low | `VersionHistoryView` / `VersionPreviewCanvas` minor a11y (`aria-label`, `role="alert"` on error, clear dialog notice/error on Back) | ✅ Fixed |
+| 10 | Low | Dark-mode `#fff` on `--color-primary` contrast & pre-existing `button:disabled { cursor: wait; }` | 📝 Noted as pre-existing / visual check clean |
+| 11 | Low | `localDayKey` fallback order mismatch (`updatedAt \|\| versionId` vs `versionId \|\| updatedAt`) | ✅ Fixed |
+| 12 | Low | Document why `!candidate.deleted` wins over `versionId` in `isBetterDeletedCandidate` | ✅ Fixed |
+| 13 | Low | Extra test coverage: weak/unquoted `If-Match`, `restoreDrawing` lock serialization, `formatDayLabel` & invalid dates, E2E burst collapse/expand | ✅ Fixed |

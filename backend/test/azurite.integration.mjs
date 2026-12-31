@@ -65,9 +65,64 @@ try {
   res = await fetch(dUrl, { headers: who });
   assert.equal(await res.text(), sceneJson(2));
   assert.equal(decodeURIComponent(res.headers.get("x-drawing-name")), "Renamed");
+  assert.equal((await fetch(dUrl, { headers: who })).status, 200);
   assert.equal((await fetch(dUrl, { method: "DELETE", headers: who })).status, 204);
   assert.equal((await fetch(dUrl, { method: "PUT", headers: { ...who, "if-match": d2.etag }, body: sceneJson(4) })).status, 404);
   assert.equal(await store.delete(`users/x/drawings/${d.id}`), false);
+
+  // Blob versioning + trash restore against Azurite (--accountConfigAsJson '{"isBlobVersioningEnabled":true}').
+  const vCreate = await fetch(`${base}/me/drawings?name=${encodeURIComponent("Versioned ✏️")}`, {
+    method: "POST",
+    headers: who,
+    body: sceneJson(10),
+  });
+  assert.equal(vCreate.status, 201);
+  const vd1 = await vCreate.json();
+  const vUrl = `${base}/me/drawings/${vd1.id}`;
+  const vd2 = await (
+    await fetch(vUrl, { method: "PUT", headers: { ...who, "if-match": vd1.etag }, body: sceneJson(11) })
+  ).json();
+  const vd3 = await (
+    await fetch(vUrl, { method: "PUT", headers: { ...who, "if-match": vd2.etag }, body: sceneJson(12) })
+  ).json();
+  const versionsRes = await fetch(`${vUrl}/versions`, { headers: who });
+  assert.equal(versionsRes.status, 200);
+  const { versions } = await versionsRes.json();
+  assert.ok(versions.length >= 3, `expected >=3 versions, got ${versions.length}`);
+  assert.equal(versions[0].isCurrentVersion, true);
+  const oldest = versions[versions.length - 1];
+  const oldBodyRes = await fetch(`${vUrl}/versions/${encodeURIComponent(oldest.versionId)}`, { headers: who });
+  assert.equal(oldBodyRes.status, 200);
+  assert.equal(await oldBodyRes.text(), sceneJson(10));
+  // Stale ETag -> 412; valid ETag -> 200 creating a new current version.
+  assert.equal(
+    (
+      await fetch(`${vUrl}/versions/${encodeURIComponent(oldest.versionId)}/restore`, {
+        method: "POST",
+        headers: { ...who, "if-match": vd1.etag },
+      })
+    ).status,
+    412,
+  );
+  const vRestored = await fetch(`${vUrl}/versions/${encodeURIComponent(oldest.versionId)}/restore`, {
+    method: "POST",
+    headers: { ...who, "if-match": vd3.etag },
+  });
+  assert.equal(vRestored.status, 200);
+  assert.equal(await (await fetch(vUrl, { headers: who })).text(), sceneJson(10));
+  const versionsAfter = (await (await fetch(`${vUrl}/versions`, { headers: who })).json()).versions;
+  assert.equal(versionsAfter.length, versions.length + 1);
+  // Delete -> appears in Trash with deletedAt: null -> restore -> 200 -> duplicate restore 409.
+  assert.equal((await fetch(vUrl, { method: "DELETE", headers: who })).status, 204);
+  const trash = (await (await fetch(`${base}/me/trash`, { headers: who })).json()).drawings;
+  const trashed = trash.find((x) => x.id === vd1.id);
+  assert.ok(trashed, "deleted drawing must appear in /me/trash");
+  assert.equal(trashed.deletedAt, null);
+  const tRestore = await fetch(`${base}/me/trash/${vd1.id}/restore`, { method: "POST", headers: who });
+  assert.equal(tRestore.status, 200);
+  assert.equal(await (await fetch(vUrl, { headers: who })).text(), sceneJson(10));
+  assert.equal((await fetch(`${base}/me/trash/${vd1.id}/restore`, { method: "POST", headers: who })).status, 409);
+  assert.equal((await fetch(vUrl, { method: "DELETE", headers: who })).status, 204);
 
   // Workspaces: the index blob's first write (If-None-Match: *) and later
   // If-Match writes, and moves that leave the drawing's ETag untouched.

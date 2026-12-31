@@ -374,10 +374,10 @@ try {
   const row = (p, name) => p.locator('[data-testid="cloud-drawing-item"]').filter({ has: p.getByTitle(`Open "${name}"`) });
   const wsRow = (p, name) => p.locator(`[data-testid="cloud-workspace-item"][data-workspace-name="${name}"]`);
   const manage = async (p) => {
-    await p.getByRole("button", { name: "Manage workspaces" }).click();
+    await p.locator(".CloudDrawingsDialog__toolbar-tabs").getByRole("button", { name: "Workspaces", exact: true }).click();
     await p.getByTestId("cloud-workspaces-manage").waitFor();
   };
-  const backToDrawings = (p) => p.getByRole("button", { name: "Back to drawings" }).click();
+  const backToDrawings = (p) => p.locator(".CloudDrawingsDialog__toolbar-tabs").getByRole("button", { name: "Drawings", exact: true }).click();
   const createWs = async (p, name) => {
     await p.locator(".CloudDrawingsDialog__manage-create input").fill(name);
     await p.getByRole("button", { name: "Create workspace" }).click();
@@ -1142,6 +1142,161 @@ try {
   assert.equal(new Set(hostIdsAfter).size, hostIdsAfter.length, "all element IDs distinct");
   await zCtx.close();
   results.appendToCanvas = true;
+
+  // 25. Version history: burst grouping, read-only canvas preview, open-as-copy, restore + If-Match 412.
+  step("25. Version history preview, open-as-copy, and restore");
+  const hCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const h = await hCtx.newPage();
+  h.on("pageerror", (e) => errors.push(`H: ${e.message}`));
+  await h.goto(BASE + "/");
+  await h.waitForSelector("canvas", { timeout: 20000 });
+  await h.waitForTimeout(1000);
+  const vDoc = await createDrawingVia(h, "History plan", null, [elStub("vh-1", 0)]);
+  const v2 = await h.evaluate(async ([id, etag, els]) => {
+    const r = await fetch(`/api/v2/me/drawings/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ type: "excalidraw", version: 2, elements: els, appState: {}, files: {} }),
+    });
+    return { status: r.status, body: await r.json() };
+  }, [vDoc.id, vDoc.etag, [elStub("vh-1", 0), elStub("vh-2", 40)]]);
+  assert.equal(v2.status, 200);
+  const vRenamed = await h.evaluate(async ([id, etag]) => {
+    const r = await fetch(`/api/v2/me/drawings/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ name: "History plan v2" }),
+    });
+    return { status: r.status, body: await r.json() };
+  }, [vDoc.id, v2.body.etag]);
+  assert.equal(vRenamed.status, 200);
+  const v3 = await h.evaluate(async ([id, etag, els]) => {
+    const r = await fetch(`/api/v2/me/drawings/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ type: "excalidraw", version: 2, elements: els, appState: {}, files: {} }),
+    });
+    return { status: r.status, body: await r.json() };
+  }, [vDoc.id, vRenamed.body.etag, [elStub("vh-1", 0), elStub("vh-2", 40), elStub("vh-3", 80)]]);
+  assert.equal(v3.status, 200);
+
+  // Open the drawing as active, then inspect History.
+  await openDialog(h);
+  await h.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${vDoc.id}"] .CloudDrawingsDialog__item-open`).click();
+  await waitForTrigger(h, /History plan v2.*Saved/);
+  await expectEls(h, 3);
+  await openDialog(h);
+  await h.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${vDoc.id}"]`).getByTestId("cloud-drawing-history").click();
+  await h.getByTestId("version-history-view").waitFor();
+  await h.getByTestId("version-history-list").waitFor();
+  assert.match(await h.getByTestId("version-history-retention").innerText(), /30 days/);
+
+  // Expand/collapse autosave burst toggle genuinely collapses and re-expands.
+  const burstToggle = h.getByTestId("version-burst-toggle");
+  const versionItems = h.getByTestId("version-history-item");
+  if ((await burstToggle.count()) > 0) {
+    const initialExpanded = (await burstToggle.first().getAttribute("aria-expanded")) === "true";
+    if (initialExpanded) {
+      await burstToggle.first().click();
+      assert.equal(await burstToggle.first().getAttribute("aria-expanded"), "false", "burst must collapse");
+      assert.equal(await versionItems.count(), 1, "collapsed burst shows only head version");
+      await burstToggle.first().click();
+      assert.equal(await burstToggle.first().getAttribute("aria-expanded"), "true", "burst must re-expand");
+    } else {
+      await burstToggle.first().click();
+      assert.equal(await burstToggle.first().getAttribute("aria-expanded"), "true", "burst must expand");
+    }
+  }
+  const countBeforeRestore = await versionItems.count();
+  assert.ok(countBeforeRestore >= 4, `expected >=4 versions in history, got ${countBeforeRestore}`);
+
+  // Select the oldest version (1 element) and verify read-only canvas preview renders.
+  await versionItems.last().click();
+  const previewCanvas = h.getByTestId("version-preview-canvas");
+  await previewCanvas.waitFor({ timeout: 10000 });
+  const dims = await previewCanvas.evaluate((c) => ({ w: c.width, h: c.height }));
+  assert.ok(dims.w > 0 && dims.h > 0, `expected non-zero preview canvas, got ${JSON.stringify(dims)}`);
+
+  // Open as new copy -> opens 1-element copy on canvas while original stays at 3 elements.
+  await h.getByTestId("version-open-copy-btn").click();
+  await h.locator(".CloudDrawingsDialog").waitFor({ state: "detached", timeout: 10000 });
+  await expectEls(h, 1);
+  assert.equal(await storedElementCount(h, vDoc.id), 3, "original drawing untouched after open-as-copy");
+
+  // Re-open original drawing (3 elements), open History, restore oldest (1 element).
+  await openDialog(h);
+  await h.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${vDoc.id}"] .CloudDrawingsDialog__item-open`).click();
+  await waitForTrigger(h, /History plan v2.*Saved/);
+  await expectEls(h, 3);
+  await openDialog(h);
+  await h.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${vDoc.id}"]`).getByTestId("cloud-drawing-history").click();
+  await h.getByTestId("version-history-view").waitFor();
+  await h.getByTestId("version-history-list").waitFor();
+  if ((await burstToggle.count()) > 0 && (await burstToggle.first().getAttribute("aria-expanded")) === "false") {
+    await burstToggle.first().click();
+  }
+  const oldestVid = await h.getByTestId("version-history-item").last().getAttribute("data-version-id");
+  await h.getByTestId("version-history-item").last().click();
+  await h.getByTestId("version-preview-canvas").waitFor({ timeout: 10000 });
+  await h.getByTestId("version-restore-btn").click();
+  await h.getByText(/Canvas reloaded/).waitFor({ timeout: 10000 });
+  await expectEls(h, 1);
+  assert.equal(await storedElementCount(h, vDoc.id), 1, "active drawing restored to 1 element");
+
+  // Confirm stale If-Match returns 412 on version restore endpoint.
+  const staleRestore = await h.evaluate(async ([id, vid, etag]) => {
+    const r = await fetch(`/api/v2/me/drawings/${id}/versions/${encodeURIComponent(vid)}/restore`, {
+      method: "POST",
+      headers: { "If-Match": etag },
+    });
+    return r.status;
+  }, [vDoc.id, oldestVid, vDoc.etag]);
+  assert.equal(staleRestore, 412);
+  // Confirm non-destructive history (version count increased).
+  const versionsAfter = (await meApi(h, "GET", `/drawings/${vDoc.id}/versions`)).body.versions;
+  assert.equal(versionsAfter.length, countBeforeRestore + 1, "restore appends a new current version");
+  assert.equal(versionsAfter[0].name, "History plan v2", "restore preserves current renamed title");
+  results.versionHistory = true;
+
+  // 26. Trash tab: retention footer, locate by ID, restore back to Personal.
+  step("26. Recently deleted (Trash) restore");
+  const trashDoc = await createDrawingVia(h, "To trash and back", null, [elStub("tr-1", 0), elStub("tr-2", 50)]);
+  assert.equal((await meApi(h, "DELETE", `/drawings/${trashDoc.id}`)).status, 204);
+  await closeDialog(h);
+  await openDialog(h);
+  await h.getByTestId("cloud-drawings-tab-trash").click();
+  await h.getByTestId("cloud-trash-view").waitFor();
+  assert.match(await h.getByTestId("trash-retention").innerText(), /30 days/);
+  const trashRow = h.locator(`[data-testid="cloud-trash-item"][data-drawing-id="${trashDoc.id}"]`);
+  await trashRow.waitFor();
+  await trashRow.getByTestId("cloud-trash-restore").click();
+  await trashRow.waitFor({ state: "detached", timeout: 10000 });
+  assert.equal(await storedElementCount(h, trashDoc.id), 2, "restored drawing keeps all elements");
+  results.trashRestore = true;
+
+  // 27. Mobile 375x812 smoke check for DrawingRow (5 controls) and VersionHistoryView.
+  step("27. Mobile 375x812 layout check");
+  await h.setViewportSize({ width: 375, height: 812 });
+  await h.locator(".CloudDrawingsDialog .Modal__close, .CloudDrawingsDialog button[aria-label='Close']").first().click();
+  await h.locator(".CloudDrawingsDialog").waitFor({ state: "detached" });
+  await h.getByTestId("main-menu-trigger").click();
+  await h.getByTestId("cloud-drawings-menu-item").click();
+  await h.locator(".CloudDrawingsDialog").waitFor();
+  const rowOverflow = await h.evaluate(() => {
+    const d = document.querySelector(".CloudDrawingsDialog");
+    return d ? d.scrollWidth > d.clientWidth + 4 : false;
+  });
+  assert.equal(rowOverflow, false, "mobile My drawings dialog must not overflow horizontally");
+  await h.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${vDoc.id}"]`).getByTestId("cloud-drawing-history").click();
+  await h.getByTestId("version-history-view").waitFor();
+  await h.getByTestId("version-preview-canvas").waitFor({ timeout: 10000 });
+  const histOverflow = await h.evaluate(() => {
+    const d = document.querySelector(".CloudDrawingsDialog");
+    return d ? d.scrollWidth > d.clientWidth + 4 : false;
+  });
+  assert.equal(histOverflow, false, "mobile Version history view must not overflow horizontally");
+  await hCtx.close();
+  results.mobileHistoryLayout = true;
 
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });
