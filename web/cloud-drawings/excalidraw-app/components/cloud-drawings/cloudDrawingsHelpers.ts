@@ -104,22 +104,58 @@ export const formatSize = (bytes: number) =>
 export const plural = (n: number, word: string) =>
   `${n} ${word}${n === 1 ? "" : "s"}`;
 
+export type SortOrder = "updated" | "name";
+
 /**
- * Personal first, then workspaces with drawings, most recently updated
- * drawing first (ties: older workspace first, then name). Empty workspaces
- * are left out.
+ * Groups drawings (Personal first, then workspaces with drawings), applying
+ * optional case-insensitive search (matching drawing name or workspace name)
+ * and sorting (`updated` newest-first or `name` A–Z with deterministic ID
+ * tiebreak). While searching, empty groups (including Personal) are omitted.
  */
 export const groupDrawings = (
   drawings: CloudDrawingInfo[],
   workspaces: Workspace[],
+  opts: { query?: string; sort?: SortOrder } = {},
 ): DrawingGroup[] => {
+  const query = (opts.query ?? "").normalize("NFC").trim().toLowerCase();
+  const sort: SortOrder = opts.sort ?? "updated";
   const known = new Set(workspaces.map((ws) => ws.id));
+
+  const sortDrawings = (list: CloudDrawingInfo[]) =>
+    sort === "name"
+      ? [...list].sort(
+          (a, b) =>
+            a.name.localeCompare(b.name, undefined, {
+              sensitivity: "base",
+              numeric: true,
+            }) || a.id.localeCompare(b.id),
+        )
+      : [...list].sort(
+          (a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+        );
+
+  const filterForGroup = (groupName: string, list: CloudDrawingInfo[]) => {
+    if (!query) {
+      return sortDrawings(list);
+    }
+    const wsMatch = groupName.normalize("NFC").toLowerCase().includes(query);
+    return sortDrawings(
+      wsMatch
+        ? list
+        : list.filter((d) =>
+            d.name.normalize("NFC").toLowerCase().includes(query),
+          ),
+    );
+  };
+
   const personal: DrawingGroup = {
     key: PERSONAL_VALUE,
     workspace: null,
     name: PERSONAL,
-    drawings: drawings.filter(
-      (d) => !d.workspaceId || !known.has(d.workspaceId),
+    drawings: filterForGroup(
+      PERSONAL,
+      drawings.filter((d) => !d.workspaceId || !known.has(d.workspaceId)),
     ),
   };
   const latest = (group: DrawingGroup) =>
@@ -132,14 +168,24 @@ export const groupDrawings = (
       key: ws.id,
       workspace: ws,
       name: ws.name,
-      drawings: drawings.filter((d) => d.workspaceId === ws.id),
+      drawings: filterForGroup(
+        ws.name,
+        drawings.filter((d) => d.workspaceId === ws.id),
+      ),
     }))
     .filter((group) => group.drawings.length > 0)
-    .sort(
-      (a, b) =>
-        latest(b).localeCompare(latest(a)) ||
-        a.workspace.createdAt.localeCompare(b.workspace.createdAt) ||
-        a.name.localeCompare(b.name),
+    .sort((a, b) =>
+      sort === "name"
+        ? a.name.localeCompare(b.name, undefined, {
+            sensitivity: "base",
+            numeric: true,
+          }) || a.workspace.createdAt.localeCompare(b.workspace.createdAt)
+        : latest(b).localeCompare(latest(a)) ||
+          a.workspace.createdAt.localeCompare(b.workspace.createdAt) ||
+          a.name.localeCompare(b.name),
     );
+  if (query && personal.drawings.length === 0) {
+    return groups;
+  }
   return [personal, ...groups];
 };

@@ -39,6 +39,7 @@ const routes = [
   { method: "POST", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, kind: "drawing", handler: createDrawing },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: getDrawing },
   { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, kind: "drawing", handler: putDrawing },
+  { method: "POST", re: new RegExp(`^${API}/me/drawings/${ID}/duplicate$`), auth: true, kind: "drawing", handler: duplicateDrawing },
   { method: "PATCH", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, kind: "meta", handler: renameDrawing },
   { method: "DELETE", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: deleteDrawing },
   { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}/workspace$`), auth: true, kind: "meta", handler: moveDrawing },
@@ -218,13 +219,24 @@ async function touchFlatFile(ctx, id) {
 
 const drawingsPrefix = (user) => `users/${user.id}/drawings/`;
 
+function truncateUtf16Safe(str, maxLen) {
+  if (str.length <= maxLen) return str;
+  return str.slice(0, maxLen).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 function normalizeName(raw) {
-  const name = String(raw ?? "")
+  const collapsed = String(raw ?? "")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_NAME_LENGTH);
+    .trim();
+  const name = truncateUtf16Safe(collapsed, MAX_NAME_LENGTH).trim();
   return name || DEFAULT_NAME;
+}
+
+function copyDrawingName(baseName) {
+  const suffix = " (copy)";
+  const trimmedBase = truncateUtf16Safe(baseName, MAX_NAME_LENGTH - suffix.length).trimEnd();
+  return normalizeName(`${trimmedBase}${suffix}`);
 }
 
 function decodeName(metadata) {
@@ -390,6 +402,99 @@ async function putDrawing(ctx, id) {
   });
   res.setHeader("ETag", etag);
   json(res, 200, drawingInfo(id, { etag, size: body.length, metadata: nameMetadata(name), lastModified: new Date() }));
+}
+
+async function duplicateDrawing(ctx, id) {
+  const { req, res, store, workspaces, logger, limit, budget, user } = ctx;
+  req.resume();
+  // Fail fast on a deleting workspace with a single index read before opening
+  // the source blob stream.
+  const workspaceId = await workspaces.assignmentForDuplicate(user.id, id);
+  const blob = await store.openRead(`${drawingsPrefix(user)}${id}`);
+  if (!blob) return notFound(res);
+
+  let consumed = false;
+  const noopError = () => {};
+  blob.stream.on("error", noopError);
+  let body;
+  try {
+    if (!Number.isSafeInteger(blob.length) || blob.length < 0 || blob.length > limit) {
+      throw new PayloadTooLarge();
+    }
+    if (!budget.tryAcquire(blob.length)) {
+      throw new ServerBusy();
+    }
+    ctx.heldBytes += blob.length;
+    const cap = blob.length;
+    consumed = true;
+    blob.stream.removeListener("error", noopError);
+    body = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        blob.stream.destroy();
+        reject(err);
+      };
+      blob.stream.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > cap) {
+          fail(new PayloadTooLarge());
+          return;
+        }
+        chunks.push(chunk);
+      });
+      blob.stream.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks, size));
+      });
+      blob.stream.on("error", fail);
+      blob.stream.on("close", () => {
+        if (!settled) fail(new Error("Blob stream closed prematurely"));
+      });
+    });
+  } finally {
+    if (consumed) {
+      blob.stream.removeListener("error", noopError);
+    } else {
+      // Keep noopError attached so an async 'error' emitted during destroy()
+      // cannot crash the process.
+      blob.stream.destroy();
+    }
+  }
+
+  const name = copyDrawingName(decodeName(blob.metadata));
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const newId = randomBytes(16).toString("base64url");
+    const newBlobName = `${drawingsPrefix(user)}${newId}`;
+    const etag = await store.put(newBlobName, body, {
+      ifNotExists: true,
+      contentType: "application/json",
+      metadata: nameMetadata(name),
+    });
+    if (etag) {
+      if (workspaceId !== null) {
+        try {
+          await workspaces.assignNew(user.id, newId, workspaceId);
+        } catch (err) {
+          await deleteWithRetry(store, newBlobName, logger);
+          if (err instanceof HttpError) throw err;
+          logger.error(`[api] assigning duplicated drawing to a workspace failed: ${err?.message ?? err}`);
+          throw new HttpError(503, "Could not save the drawing to the workspace, retry shortly", { retryAfter: 2 });
+        }
+      }
+      res.setHeader("ETag", etag);
+      return json(
+        res,
+        201,
+        drawingInfo(newId, { etag, size: body.length, metadata: nameMetadata(name), lastModified: new Date() }, { workspaceId }),
+      );
+    }
+  }
+  throw new Error("Could not allocate a unique drawing id");
 }
 
 async function renameDrawing(ctx, id) {

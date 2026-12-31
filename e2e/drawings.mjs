@@ -148,10 +148,18 @@ try {
   assert.equal(await storedElementCount(a, saved.id), 4);
   results.reloadKeepsLink = true;
 
-  // 6. Rename via the dialog (also updates the trigger) and save a copy.
+  // 6. Inline rename via the dialog (Esc cancels without closing dialog;
+  //    Enter commits and updates the trigger) and autosave continues.
   await openDialog(a);
-  a.once("dialog", (d) => d.accept("Renamed plan"));
   await a.locator(".CloudDrawingsDialog__item-action", { hasText: "Rename" }).first().click();
+  const renameInput = a.getByTestId("cloud-drawing-rename-input");
+  await renameInput.fill("Cancelled name");
+  await renameInput.press("Escape");
+  await a.locator(".CloudDrawingsDialog").waitFor(); // dialog stays open
+  assert.match(await triggerText(a), /E2E plan.*Saved/);
+  await a.locator(".CloudDrawingsDialog__item-action", { hasText: "Rename" }).first().click();
+  await a.getByTestId("cloud-drawing-rename-input").fill("Renamed plan");
+  await a.getByTestId("cloud-drawing-rename-input").press("Enter");
   await waitForTrigger(a, /Renamed plan.*Saved/);
   await a.waitForTimeout(300);
   await draw(a, 800, 450);
@@ -280,6 +288,7 @@ try {
       target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: 600, clientY: 400 }));
     }, fileJson);
   await dropFile();
+  await a.locator(".CloudFileDropDialog").getByRole("button", { name: "Replace canvas" }).click();
   await waitForTrigger(a, /^\s*My drawings\s*$/);
   await draw(a, 900, 700);
   await a.waitForTimeout(3000);
@@ -314,12 +323,14 @@ try {
   prompt = "";
   a.once("dialog", (d) => { prompt = d.message(); d.dismiss(); });
   await dropFile();
+  await a.locator(".CloudFileDropDialog").getByRole("button", { name: "Replace canvas" }).click();
   await a.waitForTimeout(1500);
   assert.match(prompt, /could not be saved/);
   assert.deepEqual(await localIds(a), unsavedCanvas, "canvas kept after cancelling the file load");
   assert.match(await triggerText(a), /Other.*Conflict/);
   a.once("dialog", (d) => d.accept());
   await dropFile();
+  await a.locator(".CloudFileDropDialog").getByRole("button", { name: "Replace canvas" }).click();
   await waitForTrigger(a, /^\s*My drawings\s*$/);
   const fileIds = JSON.parse(fileJson).elements.filter((e) => !e.isDeleted).map((e) => e.id).sort();
   await a.waitForFunction(
@@ -987,6 +998,150 @@ try {
   );
   await kCtx.close();
   results.signOutFlows = true;
+
+  // 21. Search, sort, storage summary & inline rename (blur-to-save).
+  step("21. Search, sort, storage summary & inline rename");
+  const zCtx = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
+  const z = await zCtx.newPage();
+  z.on("pageerror", (e) => errors.push(`Z: ${e.message}`));
+  await z.goto(BASE + "/");
+  await z.waitForSelector("canvas", { timeout: 20000 });
+  await z.waitForTimeout(1200);
+  // Clean slate for sections 21-24.
+  for (const ws of await listWorkspaces(z)) {
+    await meApi(z, "DELETE", `/workspaces/${ws.id}?drawings=${ws.deleteMode ? "delete" : "unassign"}`);
+  }
+  for (const d of await listDrawings(z)) {
+    await z.evaluate((id) => fetch(`/api/v2/me/drawings/${id}`, { method: "DELETE" }), d.id);
+  }
+  const wsEng = (await meApi(z, "POST", "/workspaces", { name: "Engineering" })).body;
+  const wsArt = (await meApi(z, "POST", "/workspaces", { name: "Design" })).body;
+  const elStub = (id, x = 10) => ({
+    id, type: "rectangle", x, y: 10, width: 80, height: 60, angle: 0,
+    strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "solid",
+    strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100,
+    groupIds: [], frameId: null, index: "a0", roundness: null, seed: 1,
+    version: 1, versionNonce: 1, isDeleted: false, boundElements: null,
+    updated: 1, link: null, locked: false,
+  });
+  await createDrawingVia(z, "Zeta spec", wsEng.id, [elStub("z1")]);
+  await new Promise((r) => setTimeout(r, 150));
+  const alphaDoc = await createDrawingVia(z, "Alpha spec", wsEng.id, [elStub("a1")]);
+  await createDrawingVia(z, "Mockup", wsArt.id, [elStub("m1")]);
+  await openDialog(z);
+  const summaryText = await z.getByTestId("cloud-drawings-summary").innerText();
+  assert.match(summaryText, /^3 drawings · /);
+
+  // Collapse Engineering, then search should auto-expand it and hide Design.
+  await z.locator('[data-group-name="Engineering"] .CloudDrawingsDialog__group-toggle').click();
+  assert.equal(await z.locator('[data-testid="cloud-drawing-item"]').count(), 1);
+  await z.getByTestId("cloud-drawings-search").fill("alpha");
+  await z.waitForFunction(() => document.querySelectorAll('[data-testid="cloud-drawing-item"]').length === 1);
+  assert.equal(await z.locator('[data-group-name="Design"]').count(), 0);
+  await z.getByTestId("cloud-drawings-select-visible").click();
+  assert.match(await z.getByTestId("cloud-drawings-bulk").innerText(), /1 selected/);
+  await z.getByTestId("cloud-drawings-search").fill("no-such-match");
+  await z.getByText(/No drawings match/).waitFor();
+  await z.getByRole("button", { name: "Clear search" }).click();
+
+  // Sort by Name (A-Z): Alpha spec before Zeta spec, Design before Engineering.
+  await z.locator('[data-group-name="Engineering"] .CloudDrawingsDialog__group-toggle').click();
+  await z.getByTestId("cloud-drawings-sort").selectOption("name");
+  const sortedGroups = await z.locator('[data-testid="cloud-drawings-group"]').evaluateAll((els) => els.map((e) => e.dataset.groupName));
+  assert.deepEqual(sortedGroups, ["Personal", "Design", "Engineering"]);
+  const engNames = await z.locator('[data-group-name="Engineering"] .CloudDrawingsDialog__item-name').allInnerTexts();
+  assert.deepEqual(engNames, ["Alpha spec", "Zeta spec"]);
+
+  // Inline rename via blur-to-save.
+  await z.locator('[data-testid="cloud-drawing-item"][data-drawing-id="' + alphaDoc.id + '"] button', { hasText: "Rename" }).click();
+  await z.getByTestId("cloud-drawing-rename-input").fill("Beta spec");
+  await z.getByTestId("cloud-drawing-rename-input").blur();
+  await z.locator('[data-testid="cloud-drawing-item"][data-drawing-id="' + alphaDoc.id + '"] .CloudDrawingsDialog__item-name', { hasText: "Beta spec" }).waitFor();
+  results.searchSortRenameSummary = true;
+
+  // 22. Duplicate drawing (opens active drawing, draws pending edit, verifies flush + copy).
+  step("22. Duplicate drawing");
+  await z.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${alphaDoc.id}"] .CloudDrawingsDialog__item-open`).click();
+  await waitForTrigger(z, /Beta spec.*Saved/);
+  const beforeDupEls = await storedElementCount(z, alphaDoc.id);
+  await draw(z, 420, 260); // pending edit (mid-debounce)
+  await openDialog(z);
+  await z.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${alphaDoc.id}"]`).getByTestId("cloud-drawing-duplicate").click();
+  await z.getByText('Beta spec (copy)').waitFor();
+  const afterDup = await listDrawings(z);
+  const dupRow = afterDup.find((d) => d.name === "Beta spec (copy)");
+  assert.ok(dupRow, "duplicated drawing created");
+  assert.equal(dupRow.workspaceId, wsEng.id, "duplicate inherits workspaceId");
+  assert.equal(await storedElementCount(z, dupRow.id), beforeDupEls + 1, "pending edit flushed before duplicate");
+  results.duplicated = true;
+
+  // 23. ZIP backup export & round-trip import (plus partial failure on corrupt entry).
+  step("23. ZIP backup export & round-trip import");
+  const [download] = await Promise.all([
+    z.waitForEvent("download"),
+    z.getByTestId("cloud-drawings-export-zip").click(),
+  ]);
+  const dlPath = await download.path();
+  assert.ok(download.suggestedFilename().endsWith(".zip"));
+  const fs = await import("node:fs");
+  const zipBytes = fs.readFileSync(dlPath);
+  assert.equal(zipBytes.readUInt32LE(0), 0x04034b50, "exported file is valid PKZIP");
+  await z.getByTestId("cloud-drawings-import-input").setInputFiles({
+    name: download.suggestedFilename(),
+    mimeType: "application/zip",
+    buffer: zipBytes,
+  });
+  const preview = z.getByTestId("cloud-drawings-import-preview");
+  await preview.waitFor();
+  assert.match(await preview.innerText(), /4 drawings ready to import/);
+  assert.match(await preview.innerText(), /4 name collisions/);
+  await preview.getByRole("button", { name: /^Import \d+ drawing/ }).click();
+  await z.getByText(/Imported 4 drawings/).waitFor({ timeout: 15000 });
+  assert.equal((await listDrawings(z)).length, 8, "imported copies added without overwriting originals");
+
+  // Corrupt JSON standalone file + valid standalone .excalidraw file (partial resilience).
+  const validPayload = JSON.stringify({ type: "excalidraw", version: 2, elements: [elStub("imp-ok")] });
+  await z.getByTestId("cloud-drawings-import-input").setInputFiles([
+    { name: "ValidOne.excalidraw", mimeType: "application/json", buffer: Buffer.from(validPayload) },
+    { name: "Corrupt.excalidraw", mimeType: "application/json", buffer: Buffer.from("{not json") },
+  ]);
+  await preview.waitFor();
+  assert.match(await preview.innerText(), /1 drawing ready to import/);
+  assert.match(await preview.innerText(), /1 entry skipped/);
+  await preview.getByRole("button", { name: /^Import \d+ drawing/ }).click();
+  await z.getByText(/Imported 1 drawing/).waitFor({ timeout: 10000 });
+  assert.equal((await listDrawings(z)).length, 9);
+  results.zipExportImport = true;
+
+  // 24. Drag-and-drop Append to canvas (preserves active link, distinct IDs, autosaves).
+  step("24. Drag-and-drop Append to canvas");
+  await closeDialog(z);
+  await draw(z, 260, 260);
+  const appendTarget = await saveAs(z, "Append host");
+  const hostIdsBefore = await storedIds(z, appendTarget.id);
+  const appendPayload = JSON.stringify({
+    type: "excalidraw",
+    version: 2,
+    elements: [elStub(hostIdsBefore[0], 20)], // deliberately colliding ID
+    appState: {},
+    files: {},
+  });
+  await z.evaluate((json) => {
+    const file = new File([json], "extra.excalidraw", { type: "application/vnd.excalidraw+json" });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    const target = document.querySelector(".excalidraw-container") ?? document.querySelector(".excalidraw");
+    target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: 600, clientY: 400 }));
+  }, appendPayload);
+  await z.locator(".CloudFileDropDialog").getByRole("button", { name: "Append to canvas" }).click();
+  await waitForTrigger(z, /Append host.*Saved/);
+  await z.waitForTimeout(2600);
+  const hostIdsAfter = await storedIds(z, appendTarget.id);
+  assert.equal(hostIdsAfter.length, hostIdsBefore.length + 1, "appended element persisted via autosave");
+  assert.ok(hostIdsAfter.includes(hostIdsBefore[0]), "original element preserved");
+  assert.equal(new Set(hostIdsAfter).size, hostIdsAfter.length, "all element IDs distinct");
+  await zCtx.close();
+  results.appendToCanvas = true;
 
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });

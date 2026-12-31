@@ -140,9 +140,12 @@ jobs:
           cache-from: type=gha,scope=web
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=web' || '' }}
 
-      - name: Typecheck & lint overlay files
+      - name: Typecheck, test & lint overlay files
         run: |
           docker run --rm excalidraw-web:build yarn test:typecheck
+          docker run --rm excalidraw-web:build ./node_modules/.bin/vitest run \
+            excalidraw-app/data/zipBackup.test.ts \
+            excalidraw-app/components/cloud-drawings/appendScene.test.ts
           docker run --rm excalidraw-web:build sh -ec '
             git status --porcelain -uall > /tmp/status.txt
             ts_files=""

@@ -171,6 +171,21 @@ export function createWorkspaceService(store) {
       requireTarget(index, workspaceId);
     },
 
+    /**
+     * Single-read lookup for duplicating a drawing: returns null when
+     * unassigned or if the referenced workspace no longer exists, and throws
+     * 409 if that workspace is being deleted.
+     */
+    async assignmentForDuplicate(userId, drawingId) {
+      const { index } = await readIndex(userId);
+      const workspaceId = index.assignments[drawingId];
+      if (!workspaceId) return null;
+      const ws = findWorkspace(index, workspaceId);
+      if (!ws) return null;
+      if (ws.deleteMode) throw new HttpError(409, "The workspace is being deleted");
+      return workspaceId;
+    },
+
     create(userId, rawName) {
       const name = normalizeWorkspaceName(rawName);
       return updateIndex(userId, (index) => {

@@ -1,23 +1,31 @@
 import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
 import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
 import { TextField } from "@excalidraw/excalidraw/components/TextField";
-import clsx from "clsx";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { getCloudDrawing } from "../../data/cloudDrawings";
+import {
+  executeBackupImport,
+  exportLibraryZip,
+  planBackupImport,
+} from "../../data/zipBackup";
 
 import { ActiveDrawingBanner } from "./ActiveDrawingBanner";
+import { BackupImportPreview } from "./BackupImportPreview";
 import { DEFAULT_NAME, PERSONAL, PERSONAL_VALUE } from "./cloudDrawingsAtoms";
 import {
   errorMessage,
   formatSize,
-  formatWhen,
   groupDrawings,
   plural,
   toWorkspaceId,
 } from "./cloudDrawingsHelpers";
 import { userIcon } from "./cloudDrawingsIcons";
+import { DrawingRow } from "./DrawingRow";
 import { WorkspacesManager } from "./WorkspacesManager";
 
 import type { SaveState } from "./cloudDrawingsAtoms";
+import type { SortOrder } from "./cloudDrawingsHelpers";
 import type {
   ActiveCloudDrawing,
   CloudDrawingInfo,
@@ -25,8 +33,7 @@ import type {
   MoveResult,
   Workspace,
 } from "../../data/cloudDrawings";
-
-const DRAG_TYPE = "application/x-excalidraw-azure-drawings";
+import type { ImportPlan } from "../../data/zipBackup";
 
 export const CloudDrawingsDialog = (props: {
   onClose: () => void;
@@ -44,12 +51,19 @@ export const CloudDrawingsDialog = (props: {
     name: string,
   ) => Promise<boolean>;
   onRename: (info: CloudDrawingInfo, name: string) => Promise<CloudDrawingInfo>;
+  onDuplicate: (info: CloudDrawingInfo) => Promise<CloudDrawingInfo>;
+  onFlushActiveIfPending: () => Promise<boolean>;
   onDelete: (info: CloudDrawingInfo) => Promise<void>;
   onMove: (ids: string[], workspaceId: string | null) => Promise<MoveResult>;
   onLoadDrawings: () => Promise<CloudDrawingInfo[]>;
   onRefreshWorkspaces: () => Promise<Workspace[]>;
   onRefreshUser: () => Promise<CloudUser>;
   onCreateWorkspace: (name: string) => Promise<Workspace>;
+  onCreateDrawingRaw: (
+    name: string,
+    sceneJSON: string,
+    workspaceId: string | null,
+  ) => Promise<CloudDrawingInfo>;
   onRenameWorkspace: (ws: Workspace, name: string) => Promise<Workspace>;
   onDeleteWorkspace: (
     ws: Workspace,
@@ -75,10 +89,16 @@ export const CloudDrawingsDialog = (props: {
   const workspaces = useMemo(() => props.workspaces ?? [], [props.workspaces]);
   const [drawings, setDrawings] = useState<CloudDrawingInfo[] | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [backupProgress, setBackupProgress] = useState("");
+  const [backupInFlight, setBackupInFlight] = useState(false);
+  const [importPlan, setImportPlan] = useState<ImportPlan | null>(null);
   const [newName, setNewName] = useState(props.defaultName);
   const [saveTarget, setSaveTarget] = useState(PERSONAL_VALUE);
   const [view, setView] = useState<"drawings" | "workspaces">("drawings");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortOrder, setSortOrder] = useState<SortOrder>("updated");
   // Collapse state lives only as long as the dialog is open.
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -87,7 +107,9 @@ export const CloudDrawingsDialog = (props: {
   const [confirmDelete, setConfirmDelete] = useState<Workspace | null>(null);
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [workspacesFailed, setWorkspacesFailed] = useState(false);
-  const effectiveBusy = busy || signingOut;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const escapeSuppressedRef = useRef(false);
+  const effectiveBusy = busy || signingOut || backupInFlight;
   // Without the workspace list, grouping would wrongly show every drawing
   // under Personal, so the list waits until it has loaded.
   const workspacesUnavailable = props.workspaces === null && workspacesFailed;
@@ -123,6 +145,7 @@ export const CloudDrawingsDialog = (props: {
 
   const run = async (action: () => Promise<unknown> | unknown) => {
     setError("");
+    setNotice("");
     setBusy(true);
     try {
       return await action();
@@ -135,9 +158,48 @@ export const CloudDrawingsDialog = (props: {
   };
 
   const targets = workspaces.filter((ws) => !ws.deleteMode);
+  const isSearching = searchQuery.trim().length > 0;
   const groups = useMemo(
-    () => groupDrawings(drawings ?? [], workspaces),
-    [drawings, workspaces],
+    () =>
+      groupDrawings(drawings ?? [], workspaces, {
+        query: searchQuery,
+        sort: sortOrder,
+      }),
+    [drawings, workspaces, searchQuery, sortOrder],
+  );
+  const visibleIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const group of groups) {
+      for (const d of group.drawings) {
+        set.add(d.id);
+      }
+    }
+    return set;
+  }, [groups]);
+
+  // Prune selection when a search filter hides previously selected rows so
+  // bulk move and drag-and-drop never operate on hidden drawings.
+  useEffect(() => {
+    if (!isSearching) {
+      return;
+    }
+    setSelected((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (visibleIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [isSearching, visibleIds]);
+
+  const totalBytes = useMemo(
+    () => (drawings ?? []).reduce((sum, d) => sum + (d.size || 0), 0),
+    [drawings],
   );
   const shownGroups = new Set(groups.map((group) => group.key));
   const emptyTargets = targets.filter((ws) => !shownGroups.has(ws.id));
@@ -179,6 +241,132 @@ export const CloudDrawingsDialog = (props: {
       await refresh();
     });
 
+  const handleExportZip = async () => {
+    if (effectiveBusy || !drawings || drawings.length === 0) {
+      return;
+    }
+    setError("");
+    setNotice("");
+    setBackupInFlight(true);
+    try {
+      const synced = await props.onFlushActiveIfPending();
+      if (
+        !synced &&
+        active &&
+        !window.confirm(
+          `Your latest changes to "${active.name}" could not be saved yet. Export the last saved server version instead?`,
+        )
+      ) {
+        return;
+      }
+      const result = await exportLibraryZip(
+        drawings,
+        workspaces,
+        async (id) => (await getCloudDrawing(id)).blob.text(),
+        (progress) => {
+          setBackupProgress(
+            progress.total > 0
+              ? `Exporting ${progress.done} / ${progress.total}…`
+              : "Preparing archive…",
+          );
+        },
+      );
+      const url = URL.createObjectURL(result.blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = result.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setNotice(
+        `Exported ${plural(result.drawingCount, "drawing")} to ${
+          result.filename
+        }.`,
+      );
+    } catch (err) {
+      setError(`Export failed: ${errorMessage(err)}`);
+    } finally {
+      setBackupProgress("");
+      setBackupInFlight(false);
+    }
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || effectiveBusy) {
+      return;
+    }
+    const files = Array.from(fileList);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+    setError("");
+    setNotice("");
+    setBackupInFlight(true);
+    setBackupProgress("Reading selected file(s)…");
+    try {
+      const plan = await planBackupImport(files, drawings ?? [], workspaces);
+      setImportPlan(plan);
+    } catch (err) {
+      setError(`Could not read import file: ${errorMessage(err)}`);
+    } finally {
+      setBackupProgress("");
+      setBackupInFlight(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importPlan || effectiveBusy) {
+      return;
+    }
+    setError("");
+    setNotice("");
+    setBackupInFlight(true);
+    try {
+      const result = await executeBackupImport(
+        importPlan,
+        {
+          createWorkspace: props.onCreateWorkspace,
+          refreshWorkspaces: props.onRefreshWorkspaces,
+          createDrawing: props.onCreateDrawingRaw,
+        },
+        (progress) => {
+          setBackupProgress(`Importing ${progress.done} / ${progress.total}…`);
+        },
+      );
+      setImportPlan(null);
+      await refresh();
+      if (result.failed.length > 0) {
+        setError(
+          `Imported ${plural(result.imported, "drawing")}, but ${plural(
+            result.failed.length,
+            "drawing",
+          )} failed: ${result.failed
+            .slice(0, 5)
+            .map((f) => `"${f.name}" (${f.error})`)
+            .join(", ")}${
+            result.failed.length > 5
+              ? ` …and ${result.failed.length - 5} more`
+              : ""
+          }.`,
+        );
+      } else {
+        setNotice(
+          `Imported ${plural(result.imported, "drawing")}${
+            result.workspacesCreated > 0
+              ? ` and created ${plural(result.workspacesCreated, "workspace")}`
+              : ""
+          }.`,
+        );
+      }
+    } catch (err) {
+      setError(`Import failed: ${errorMessage(err)}`);
+    } finally {
+      setBackupProgress("");
+      setBackupInFlight(false);
+    }
+  };
+
   const newDrawingIn = (workspaceId: string | null, where: string) => {
     const name = window.prompt(
       `Name of the new drawing in ${where}`,
@@ -203,6 +391,10 @@ export const CloudDrawingsDialog = (props: {
       return next;
     });
 
+  const selectVisible = () => {
+    setSelected(new Set(visibleIds));
+  };
+
   const toggleCollapsed = (key: string) =>
     setCollapsed((current) => {
       const next = new Set(current);
@@ -211,6 +403,13 @@ export const CloudDrawingsDialog = (props: {
       }
       return next;
     });
+
+  const handleRenameEscape = useCallback(() => {
+    escapeSuppressedRef.current = true;
+    window.setTimeout(() => {
+      escapeSuppressedRef.current = false;
+    }, 0);
+  }, []);
 
   // Drag and drop: rows are dragged onto group headers or onto the empty
   // workspaces shown while dragging. Events are stopped here so the
@@ -241,129 +440,115 @@ export const CloudDrawingsDialog = (props: {
     "data-drop-target": dropTarget === key ? "true" : undefined,
   });
 
-  const moveOptions = (current: string | null | undefined) => (
-    <>
-      <option value="" disabled>
-        Move to…
-      </option>
-      <option value={PERSONAL_VALUE} disabled={!current}>
-        {PERSONAL}
-      </option>
-      {targets.map((ws) => (
-        <option key={ws.id} value={ws.id} disabled={ws.id === current}>
-          {ws.name}
-        </option>
-      ))}
-    </>
-  );
-
-  const renderRow = (drawing: CloudDrawingInfo) => (
-    <div
-      key={drawing.id}
-      className={clsx("CloudDrawingsDialog__item", {
-        "CloudDrawingsDialog__item--active": drawing.id === active?.id,
-        "CloudDrawingsDialog__item--selected": selected.has(drawing.id),
-      })}
-      data-testid="cloud-drawing-item"
-      data-drawing-id={drawing.id}
-      draggable={!effectiveBusy}
-      onDragStart={(event) => {
-        const ids = selected.has(drawing.id) ? [...selected] : [drawing.id];
-        event.dataTransfer.setData(DRAG_TYPE, JSON.stringify(ids));
-        event.dataTransfer.effectAllowed = "move";
-        setDragging(ids);
-      }}
-      onDragEnd={() => {
-        setDragging(null);
-        setDropTarget(null);
-      }}
-    >
-      <input
-        type="checkbox"
-        className="CloudDrawingsDialog__item-select"
-        checked={selected.has(drawing.id)}
-        disabled={effectiveBusy}
-        aria-label={`Select "${drawing.name}"`}
-        onChange={() => toggleSelected(drawing.id)}
-      />
-      <button
-        type="button"
-        className="CloudDrawingsDialog__item-open"
-        disabled={effectiveBusy}
-        title={`Open "${drawing.name}"`}
-        onClick={() =>
-          run(async () => {
-            if (await props.onOpen(drawing)) {
-              props.onClose();
-            }
-          })
-        }
-      >
-        <span className="CloudDrawingsDialog__item-name">{drawing.name}</span>
-        <span className="CloudDrawingsDialog__item-meta">
-          {drawing.id === active?.id ? "Open now · " : ""}
-          {formatWhen(drawing.updatedAt)} · {formatSize(drawing.size)}
-        </span>
-      </button>
-      <select
-        className="CloudDrawingsDialog__item-move"
-        value=""
-        disabled={effectiveBusy}
-        aria-label={`Move "${drawing.name}" to`}
-        title="Move to another workspace"
-        onChange={(event) =>
-          move([drawing.id], toWorkspaceId(event.target.value))
-        }
-      >
-        {moveOptions(drawing.workspaceId)}
-      </select>
-      <button
-        type="button"
-        className="CloudDrawingsDialog__item-action"
-        disabled={effectiveBusy}
-        onClick={() => {
-          const name = window.prompt("Rename drawing", drawing.name);
-          if (name !== null && name.trim() && name !== drawing.name) {
-            run(async () => {
-              try {
-                await props.onRename(drawing, name);
-              } finally {
-                await refresh();
-              }
-            });
-          }
-        }}
-      >
-        Rename
-      </button>
-      <button
-        type="button"
-        className="CloudDrawingsDialog__item-action CloudDrawingsDialog__item-action--danger"
-        disabled={effectiveBusy}
-        onClick={() => {
-          if (
-            window.confirm(
-              `Delete "${drawing.name}" from My drawings?${
-                drawing.id === active?.id
-                  ? " The canvas keeps its content but will no longer be saved."
-                  : ""
-              }`,
-            )
-          ) {
-            run(async () => {
-              await props.onDelete(drawing);
-              await refresh();
-            });
-          }
-        }}
-      >
-        Delete
-      </button>
-    </div>
-  );
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
 
   const drawingsView = (
     <>
+      <div className="CloudDrawingsDialog__filters">
+        <div className="CloudDrawingsDialog__search-wrap">
+          <input
+            type="search"
+            className="CloudDrawingsDialog__search"
+            value={searchQuery}
+            placeholder="Search drawings or workspaces…"
+            aria-label="Search drawings or workspaces"
+            data-testid="cloud-drawings-search"
+            onChange={(event) => setSearchQuery(event.target.value)}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="CloudDrawingsDialog__item-action"
+              data-testid="cloud-drawings-search-clear"
+              onClick={() => setSearchQuery("")}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <select
+          className="CloudDrawingsDialog__sort"
+          value={sortOrder}
+          aria-label="Sort drawings"
+          data-testid="cloud-drawings-sort"
+          onChange={(event) => setSortOrder(event.target.value as SortOrder)}
+        >
+          <option value="updated">Last modified</option>
+          <option value="name">Name (A–Z)</option>
+        </select>
+      </div>
+
+      {drawings !== null && (
+        <div className="CloudDrawingsDialog__meta-bar">
+          <span
+            className="CloudDrawingsDialog__summary"
+            data-testid="cloud-drawings-summary"
+          >
+            {drawings.length === 0
+              ? "0 drawings"
+              : `${plural(drawings.length, "drawing")} · ${formatSize(
+                  totalBytes,
+                )}`}
+          </span>
+          <div className="CloudDrawingsDialog__backup-actions">
+            {visibleIds.size > 0 && (
+              <button
+                type="button"
+                className="CloudDrawingsDialog__item-action"
+                disabled={effectiveBusy}
+                data-testid="cloud-drawings-select-visible"
+                onClick={selectVisible}
+              >
+                Select visible
+              </button>
+            )}
+            <button
+              type="button"
+              className="CloudDrawingsDialog__item-action"
+              disabled={effectiveBusy || drawings.length === 0}
+              data-testid="cloud-drawings-export-zip"
+              onClick={() => void handleExportZip()}
+            >
+              Export all (.zip)
+            </button>
+            <button
+              type="button"
+              className="CloudDrawingsDialog__item-action"
+              disabled={effectiveBusy}
+              data-testid="cloud-drawings-import-btn"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Import (.zip / .excalidraw)
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".zip,.excalidraw,.json"
+              multiple
+              hidden
+              data-testid="cloud-drawings-import-input"
+              onChange={(event) => void handleImportFiles(event.target.files)}
+            />
+          </div>
+        </div>
+      )}
+
+      {backupProgress && !importPlan && (
+        <div className="CloudDrawingsDialog__notice" role="status">
+          {backupProgress}
+        </div>
+      )}
+
+      {importPlan && (
+        <BackupImportPreview
+          plan={importPlan}
+          busy={effectiveBusy}
+          progressText={backupProgress}
+          onConfirm={() => void handleConfirmImport()}
+          onCancel={() => setImportPlan(null)}
+        />
+      )}
+
       {selected.size > 0 && props.workspaces !== null && (
         <div
           className="CloudDrawingsDialog__bulk"
@@ -443,9 +628,20 @@ export const CloudDrawingsDialog = (props: {
           </div>
         ) : drawings === null || props.workspaces === null ? (
           <div className="CloudDrawingsDialog__empty">Loading…</div>
+        ) : isSearching && groups.length === 0 ? (
+          <div className="CloudDrawingsDialog__empty">
+            No drawings match "{searchQuery.trim()}".{" "}
+            <button
+              type="button"
+              className="CloudDrawingsDialog__item-action"
+              onClick={() => setSearchQuery("")}
+            >
+              Clear search
+            </button>
+          </div>
         ) : (
           groups.map((group) => {
-            const isCollapsed = collapsed.has(group.key);
+            const isCollapsed = !isSearching && collapsed.has(group.key);
             return (
               <section
                 key={group.key}
@@ -497,7 +693,68 @@ export const CloudDrawingsDialog = (props: {
                         : "No drawings outside workspaces."}
                     </div>
                   ) : (
-                    group.drawings.map(renderRow)
+                    group.drawings.map((drawing) => (
+                      <DrawingRow
+                        key={drawing.id}
+                        drawing={drawing}
+                        active={active}
+                        busy={effectiveBusy}
+                        selected={selectedSet}
+                        targets={targets}
+                        isDeletingWorkspace={Boolean(
+                          group.workspace?.deleteMode,
+                        )}
+                        onToggleSelected={toggleSelected}
+                        onOpen={(d) =>
+                          run(async () => {
+                            if (await props.onOpen(d)) {
+                              props.onClose();
+                            }
+                          })
+                        }
+                        onMove={move}
+                        onRename={(d, nextName) =>
+                          run(async () => {
+                            try {
+                              await props.onRename(d, nextName);
+                            } finally {
+                              await refresh();
+                            }
+                          })
+                        }
+                        onDuplicate={(d) =>
+                          run(async () => {
+                            const created = await props.onDuplicate(d);
+                            await refresh();
+                            if (created.id !== d.id) {
+                              setNotice(`Duplicated "${d.name}".`);
+                            }
+                          })
+                        }
+                        onDelete={(d) => {
+                          if (
+                            window.confirm(
+                              `Delete "${d.name}" from My drawings?${
+                                d.id === active?.id
+                                  ? " The canvas keeps its content but will no longer be saved."
+                                  : ""
+                              }`,
+                            )
+                          ) {
+                            run(async () => {
+                              await props.onDelete(d);
+                              await refresh();
+                            });
+                          }
+                        }}
+                        onDragStart={setDragging}
+                        onDragEnd={() => {
+                          setDragging(null);
+                          setDropTarget(null);
+                        }}
+                        onRenameEscape={handleRenameEscape}
+                      />
+                    ))
                   ))}
               </section>
             );
@@ -511,7 +768,12 @@ export const CloudDrawingsDialog = (props: {
     <Dialog
       className="CloudDrawingsDialog"
       size="regular"
-      onCloseRequest={props.onClose}
+      onCloseRequest={() => {
+        if (escapeSuppressedRef.current || backupInFlight) {
+          return;
+        }
+        props.onClose();
+      }}
       title="My drawings"
     >
       <div
@@ -628,6 +890,12 @@ export const CloudDrawingsDialog = (props: {
       {error && (
         <div className="CloudDrawingsDialog__error" role="alert">
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="CloudDrawingsDialog__notice" role="status">
+          {notice}
         </div>
       )}
 
