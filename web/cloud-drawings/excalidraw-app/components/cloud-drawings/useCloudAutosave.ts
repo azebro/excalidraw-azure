@@ -55,6 +55,11 @@ import {
   hasVisibleElements,
   sceneSignature,
 } from "./cloudDrawingsHelpers";
+import {
+  clearLocalLibraryOnSignOut,
+  flushCloudLibraryNow,
+  hasPendingLibraryChanges,
+} from "./cloudLibraryAdapter";
 
 import type {
   ActiveCloudDrawing,
@@ -1450,6 +1455,22 @@ export const useCloudAutosave = ({
       if (!(await confirmLeavingCanvas("signout"))) {
         return;
       }
+      if (hasPendingLibraryChanges()) {
+        for (let i = 0; i < 4 && hasPendingLibraryChanges(); i++) {
+          const ok = await flushCloudLibraryNow();
+          if (!ok) {
+            break;
+          }
+        }
+        if (
+          hasPendingLibraryChanges() &&
+          !window.confirm(
+            "Your latest shape library changes could not be saved to the cloud and will be cleared. Sign out anyway?",
+          )
+        ) {
+          return;
+        }
+      }
       detach();
       // Reset the in-memory scene AND title BEFORE removing localStorage keys
       // so Excalidraw's own unload flush writes an empty canvas instead of
@@ -1466,6 +1487,7 @@ export const useCloudAutosave = ({
         localStorage.removeItem("excalidraw");
         localStorage.removeItem("excalidraw-state");
       } catch {}
+      await clearLocalLibraryOnSignOut(excalidrawAPI);
       navigating = true;
       window.location.assign(LOGOUT_URL);
     } catch (error) {

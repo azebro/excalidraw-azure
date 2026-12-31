@@ -1298,6 +1298,279 @@ try {
   await hCtx.close();
   results.mobileHistoryLayout = true;
 
+  // 28. Cross-browser cloud library sync & deletion non-resurrection.
+  step("28. Cloud library sync & deletion non-resurrection");
+  const getCloudLib = (p) => p.evaluate(async () => {
+    const r = await fetch("/api/v2/me/library");
+    if (r.status === 404) return null;
+    return { status: r.status, etag: r.headers.get("ETag"), body: await r.json() };
+  });
+  const waitForLibCount = async (p, count, timeout = 15000) => {
+    const deadline = Date.now() + timeout;
+    let last = -1;
+    while (Date.now() < deadline) {
+      last = await p.evaluate(async () => {
+        const r = await fetch("/api/v2/me/library");
+        if (r.status === 404) return 0;
+        if (!r.ok) return -1;
+        const data = await r.json();
+        return Array.isArray(data.libraryItems) ? data.libraryItems.length : -1;
+      });
+      if (last === count) return;
+      await p.waitForTimeout(250);
+    }
+    throw new Error(`Timed out waiting for cloud library count ${count} (last=${last})`);
+  };
+  const openLibrary = async (p) => {
+    await p.locator('button.sidebar-trigger[aria-label*="Library"], button[aria-label="Library"], label[title*="Library"]').first().click();
+    await p.locator(".layer-ui__library").waitFor({ timeout: 10000 });
+  };
+  const makeLibPack = (items) => JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: items });
+  const makeLibItem = (id, name, width = 100) => ({
+    id,
+    name,
+    status: "published",
+    created: 1700000000000,
+    elements: [{
+      id: `el-${id}`,
+      type: "rectangle",
+      x: 0,
+      y: 0,
+      width,
+      height: 60,
+      angle: 0,
+      strokeColor: "#1e1e1e",
+      backgroundColor: "transparent",
+      fillStyle: "solid",
+      strokeWidth: 2,
+      strokeStyle: "solid",
+      roughness: 1,
+      opacity: 100,
+      groupIds: [],
+      frameId: null,
+      index: "a0",
+      roundness: null,
+      seed: id.split("").reduce((s, c) => s + c.charCodeAt(0), 1),
+      version: 1,
+      versionNonce: 1,
+      isDeleted: false,
+      boundElements: null,
+      updated: 1700000000000,
+      link: null,
+      locked: false,
+    }],
+  });
+  const seedIdbLibrary = (p, items) => p.evaluate(async (libraryItems) => {
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open("excalidraw-library-db");
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains("excalidraw-library-store")) {
+          req.result.createObjectStore("excalidraw-library-store");
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("excalidraw-library-store", "readwrite");
+        tx.objectStore("excalidraw-library-store").put({ libraryItems }, "libraryData");
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }, items);
+  const readIdbLibrary = (p) => p.evaluate(async () => {
+    return await new Promise((resolve) => {
+      const req = indexedDB.open("excalidraw-library-db");
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("excalidraw-library-store")) { db.close(); resolve([]); return; }
+        const tx = db.transaction("excalidraw-library-store", "readonly");
+        const get = tx.objectStore("excalidraw-library-store").get("libraryData");
+        get.onsuccess = () => { db.close(); resolve(get.result?.libraryItems ?? []); };
+        get.onerror = () => { db.close(); resolve([]); };
+      };
+      req.onerror = () => resolve([]);
+    });
+  });
+
+  // Reset server library to empty first.
+  const laCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const la = await laCtx.newPage();
+  let expectImportError = null;
+  la.on("pageerror", (e) => {
+    if (expectImportError && expectImportError.test(e.message)) return;
+    errors.push(`LA: ${e.message}`);
+  });
+  await la.route("https://libraries.excalidraw.com/**", (route) => {
+    const url = route.request().url();
+    if (url.includes("pack-alpha.excalidrawlib")) {
+      return route.fulfill({ status: 200, contentType: "application/json", body: makeLibPack([makeLibItem("lib-alpha", "Alpha Box", 100)]) });
+    }
+    if (url.includes("pack-beta.excalidrawlib")) {
+      return route.fulfill({ status: 200, contentType: "application/json", body: makeLibPack([makeLibItem("lib-beta", "Beta Box", 160)]) });
+    }
+    if (url.includes("pack-bad.excalidrawlib")) {
+      return route.fulfill({ status: 200, contentType: "application/json", body: "{not valid json" });
+    }
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await la.goto(BASE + "/");
+  await la.waitForSelector("canvas", { timeout: 20000 });
+  await la.waitForTimeout(1000);
+  // Seed clean empty cloud library for deterministic start.
+  await la.evaluate(async (body) => {
+    await fetch("/api/v2/me/library", { method: "PUT", headers: { "Content-Type": "application/json" }, body });
+  }, makeLibPack([]));
+  await la.goto(BASE + "/");
+  await la.waitForSelector("canvas", { timeout: 20000 });
+  await la.waitForTimeout(1200);
+
+  // Add a custom shape to the library via UI (draw -> select all -> Add to library).
+  await draw(la, 320, 260);
+  await la.keyboard.press("ControlOrMeta+a");
+  await openLibrary(la);
+  await la.locator(".library-unit__dragger.library-unit__pulse").waitFor({ timeout: 10000 });
+  await la.locator(".library-unit__dragger.library-unit__pulse").click({ force: true });
+  await waitForLibCount(la, 1);
+  const customLib = await getCloudLib(la);
+  const customId = customLib.body.libraryItems[0].id;
+
+  // Fresh Browser B receives the custom shape automatically.
+  const lbCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const lb = await lbCtx.newPage();
+  lb.on("pageerror", (e) => errors.push(`LB: ${e.message}`));
+  await lb.route("https://libraries.excalidraw.com/**", (route) => {
+    const url = route.request().url();
+    if (url.includes("pack-beta.excalidrawlib")) {
+      return route.fulfill({ status: 200, contentType: "application/json", body: makeLibPack([makeLibItem("lib-beta", "Beta Box", 160)]) });
+    }
+    return route.fulfill({ status: 404, body: "not found" });
+  });
+  await lb.goto(BASE + "/");
+  await lb.waitForSelector("canvas", { timeout: 20000 });
+  await lb.waitForTimeout(1200);
+  await openLibrary(lb);
+  await lb.locator(".library-unit").filter({ hasNot: lb.locator(".library-unit--skeleton") }).first().waitFor({ timeout: 10000 });
+  const lbItems = await readIdbLibrary(lb);
+  assert.equal(lbItems.length, 1, "Browser B synced library item automatically");
+  assert.equal(lbItems[0].id, customId);
+
+  // Remove the item in Browser B via UI -> reload Browser A -> deleted item does NOT resurrect.
+  await lb.locator(".library-unit").first().hover();
+  await lb.locator(".library-unit__checkbox").first().click();
+  await lb.locator(".library-menu-dropdown-container button").first().click();
+  await lb.locator(".dropdown-menu-item").filter({ hasText: /Remove|Reset/i }).first().click();
+  const confirmRemove = lb.locator(".confirm-dialog").getByRole("button", { name: /Confirm/i }).first();
+  await confirmRemove.waitFor({ timeout: 5000 });
+  await confirmRemove.click();
+  await waitForLibCount(lb, 0);
+  await la.reload();
+  await la.waitForSelector("canvas", { timeout: 20000 });
+  await la.waitForTimeout(1200);
+  assert.equal((await readIdbLibrary(la)).length, 0, "deleted item did not resurrect on Browser A reload");
+  results.libraryCrossBrowserSync = true;
+
+  // 29. Concurrent stale-tab merge safety (both additions survive 412 merge).
+  step("29. Concurrent stale-tab library merge safety");
+  const basePack = makeLibPack([makeLibItem("lib-base", "Base Box", 80)]);
+  await la.evaluate(async (body) => {
+    await fetch("/api/v2/me/library", { method: "PUT", headers: { "Content-Type": "application/json" }, body });
+  }, basePack);
+  await Promise.all([la.goto(BASE + "/"), lb.goto(BASE + "/")]);
+  await Promise.all([la.waitForSelector("canvas", { timeout: 20000 }), lb.waitForSelector("canvas", { timeout: 20000 })]);
+  await la.waitForTimeout(1200);
+
+  // Browser A installs Alpha via #addLibrary= -> server has [lib-alpha, lib-base].
+  la.once("dialog", (d) => d.accept());
+  await la.evaluate(() => { window.location.hash = "#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fpack-alpha.excalidrawlib"; });
+  await waitForLibCount(la, 2);
+
+  // Browser B (still stale at ETag of [lib-base]) installs Beta via #addLibrary= -> 412 -> merges -> ALL 3 survive!
+  lb.once("dialog", (d) => d.accept());
+  await lb.evaluate(() => { window.location.hash = "#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fpack-beta.excalidrawlib"; });
+  await waitForLibCount(lb, 3);
+  const mergedIds = (await getCloudLib(lb)).body.libraryItems.map((i) => i.id).sort();
+  assert.deepEqual(mergedIds, ["lib-alpha", "lib-base", "lib-beta"], "stale-tab 412 merge must preserve all items");
+  results.libraryStaleTabMerge = true;
+
+  // 30. #addLibrary= duplicate dedup, malformed payload, and disallowed domain resilience.
+  step("30. #addLibrary= dedup, malformed, and disallowed URLs");
+  la.once("dialog", (d) => d.accept());
+  await la.evaluate(() => { window.location.hash = "#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fpack-alpha.excalidrawlib"; });
+  await la.waitForTimeout(1500);
+  assert.equal((await getCloudLib(la)).body.libraryItems.length, 3, "duplicate #addLibrary= pack must not duplicate items");
+
+  expectImportError = /Expected property name|JSON/i;
+  try {
+    await la.evaluate(() => { window.location.hash = "#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fpack-bad.excalidrawlib"; });
+    await la.locator('[role="dialog"]').filter({ hasText: /JSON/i }).waitFor({ timeout: 10000 });
+    await la.keyboard.press("Escape");
+    await la.locator('[role="dialog"]').waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+  } finally {
+    expectImportError = null;
+  }
+  assert.equal((await getCloudLib(la)).body.libraryItems.length, 3, "malformed #addLibrary= must not damage cloud library");
+
+  expectImportError = /Invalid or disallowed library URL/i;
+  try {
+    await la.evaluate(() => { window.location.hash = "#addLibrary=https%3A%2F%2Fevil.example%2Fbad.excalidrawlib"; });
+    await la.locator('[role="dialog"]').filter({ hasText: /Invalid or disallowed library URL/i }).waitFor({ timeout: 10000 });
+    await la.keyboard.press("Escape");
+    await la.locator('[role="dialog"]').waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+  } finally {
+    expectImportError = null;
+  }
+  assert.equal((await getCloudLib(la)).body.libraryItems.length, 3, "disallowed #addLibrary= URL must be rejected");
+  results.libraryUrlImport = true;
+
+  // 31. User-switch isolation & Sign-out local cleanup (cloud preserved).
+  step("31. Library user-switch isolation & sign-out cleanup");
+  const swCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const sw = await swCtx.newPage();
+  sw.on("pageerror", (e) => errors.push(`SW: ${e.message}`));
+  await sw.goto(BASE + "/");
+  await sw.waitForSelector("canvas", { timeout: 20000 });
+  await sw.waitForTimeout(800);
+  await seedIdbLibrary(sw, [makeLibItem("foreign-item", "Foreign Shape", 222)]);
+  await sw.evaluate((legacy) => {
+    localStorage.setItem("excalidraw-azure-library-sync", JSON.stringify({
+      userId: "other-user-id",
+      initialized: true,
+      etag: '"0x1"',
+      dirty: true,
+      seq: 1,
+      addedOrUpdatedIds: ["foreign-item"],
+      deletedIds: [],
+      pendingKeepalive: null,
+    }));
+    localStorage.setItem("excalidraw-library", legacy);
+  }, JSON.stringify([makeLibItem("foreign-legacy", "Foreign Legacy", 240)]));
+  await sw.reload();
+  await sw.waitForSelector("canvas", { timeout: 20000 });
+  await sw.waitForTimeout(1500);
+  const afterSwitchIds = (await getCloudLib(sw)).body.libraryItems.map((i) => i.id).sort();
+  assert.deepEqual(afterSwitchIds, ["lib-alpha", "lib-base", "lib-beta"], "foreign user's local and legacy library must be wiped, not uploaded");
+  assert.equal(await sw.evaluate(() => localStorage.getItem("excalidraw-library")), null, "legacy key cleared on user switch");
+
+  // Sign out: intercept /.auth/logout and verify local storage + IDB cleanup while server keeps cloud library.
+  await sw.route("**/.auth/logout**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<html><body>logged out</body></html>" }));
+  await sw.evaluate(() => localStorage.setItem("excalidraw-library", "legacy-should-clear"));
+  await openDialog(sw);
+  sw.once("dialog", (d) => d.accept());
+  await sw.getByTestId("cloud-drawings-signout").click();
+  await sw.waitForURL(/\.auth\/logout/, { timeout: 10000 });
+  assert.equal(await sw.evaluate(() => localStorage.getItem("excalidraw-azure-library-sync")), null);
+  assert.equal(await sw.evaluate(() => localStorage.getItem("excalidraw-azure-library-rev")), null);
+  assert.equal(await sw.evaluate(() => localStorage.getItem("excalidraw-library")), null);
+  assert.deepEqual(await readIdbLibrary(sw), [], "local IndexedDB library must be cleared on sign-out");
+  // Check server library survived logout!
+  const postLogoutServerIds = (await getCloudLib(la)).body.libraryItems.map((i) => i.id).sort();
+  assert.deepEqual(postLogoutServerIds, ["lib-alpha", "lib-base", "lib-beta"], "cloud library must remain intact after sign-out");
+  await swCtx.close();
+  await laCtx.close();
+  await lbCtx.close();
+  results.libraryUserSwitchAndSignOut = true;
+
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });
 } catch (err) {

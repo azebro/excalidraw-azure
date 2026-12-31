@@ -11,6 +11,7 @@ import { DefaultAzureCredential, ManagedIdentityCredential } from "@azure/identi
 //                                       name kept in blob metadata)
 //   users/<userId>/workspaces.json      per-user workspaces + drawing ->
 //                                       workspace assignments (workspaces.js)
+//   users/<userId>/library.json         per-user synced Excalidraw shape library
 //
 // Store interface:
 //   init({createContainer}) / ping()
@@ -30,8 +31,8 @@ import { DefaultAzureCredential, ManagedIdentityCredential } from "@azure/identi
 //                                   (throws AlreadyExistsError if active)
 
 export class PreconditionFailedError extends Error {
-  constructor() {
-    super("precondition failed");
+  constructor(message = "Drawing was changed elsewhere") {
+    super(message);
     this.name = "PreconditionFailedError";
   }
 }

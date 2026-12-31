@@ -506,3 +506,55 @@ Code review (before pushing PR):
 | 11 | Low | `localDayKey` fallback order mismatch (`updatedAt \|\| versionId` vs `versionId \|\| updatedAt`) | ✅ Fixed |
 | 12 | Low | Document why `!candidate.deleted` wins over `versionId` in `isBetterDeletedCandidate` | ✅ Fixed |
 | 13 | Low | Extra test coverage: weak/unquoted `If-Match`, `restoreDrawing` lock serialization, `formatDayLabel` & invalid dates, E2E burst collapse/expand | ✅ Fixed |
+
+## Round 15 — Cloud-synced Excalidraw shape libraries per user (2026-12-31)
+
+Implemented GitHub Issue #8: added `GET`/`PUT /api/v2/me/library` backed by
+`users/<oid>/library.json` (≤10 MiB via `LIBRARY_LIMIT_BYTES`, ≤5,000 items,
+`UploadBudget`, `If-Match` / `If-None-Match: *` concurrency), pure sync/merge
+module (`data/cloudLibrary.ts` + Vitest tests in CI), stateful
+`CloudLibraryAdapter` + `useCloudLibrarySync` replacing
+`LibraryIndexedDBAdapter` (with minimal `app-integration.patch` removing
+`syncData`'s direct IDB overwrite and `LibraryLocalStorageMigrationAdapter`),
+fail-closed `web/Dockerfile` grep gate, sign-out cleanup in
+`useCloudAutosave.ts`, and E2E scenarios 28–31.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Multi-tab `localStorage` `syncMeta` + IDB race wipes sibling-tab edits or overwrites cloud | ✅ Fixed: `load({ source: "save" })` always reads IDB; monotonic `seq` + Web Locks (`navigator.locks`) |
+| 2 | Critical | Upstream `App.tsx` `syncData` (~line 555) bypasses `CloudLibraryAdapter` and pushes raw IDB | ✅ Fixed via `app-integration.patch` removing `syncData`'s IDB load block |
+| 3 | High | Async `suppressSave` flag races with `AdapterTransaction.queue` (loop or cloud wipe on sign-out) | ✅ Fixed: empty-delta no-op suppression + terminal `signedOut = true` gate |
+| 4 | High | `firstSync` `If-None-Match: *` `412` race or interrupted initial PUT drops local items | ✅ Fixed: persists `contributedIds` (`dirty: true`) before PUT; `firstSync: true` merge when `etag === null` |
+| 5 | High | Startup race between `#addLibrary=` URL import and `load({ source: "load" })` | ✅ Fixed: `initialLoadPromise` gate + early `pendingUrlImport` capture |
+| 6 | High | Shared-browser user-switch & sign-out privacy/data-loss gaps (`excalidraw-library`, offline switch, IDB await) | ✅ Fixed: persists `userId` immediately, wipes legacy key, prompts unsaved & awaits IDB wipe before logout |
+| 7 | High | Unacknowledged `keepalive` unload PUT replays stale deltas + 64 KiB quota contention | ✅ Fixed: `pendingKeepalive` payload-hash reconciliation + visible-online non-keepalive retry |
+| 8 | Medium | `ifNotExists` returns `false`, hardcoded 412 message, `req.resume()` on early throws, `limits.library` default | ✅ Fixed in `blobStore.js`, `api.js`, `server.js` |
+| 9 | Medium | Drawing-specific error copy, `adapter.load` never throws, no 15s retry on 4xx | ✅ Fixed in `cloudLibrary.ts` and `cloudLibraryAdapter.ts` |
+| 10 | Medium | Separate state fingerprint from content-equivalence deduplication | ✅ Fixed: `libraryItemFingerprint` + origin-normalized `libraryItemContentKey` |
+| 11 | Medium | `412` retry exhaustion & cross-device visibility refresh | ✅ Fixed: preserves `dirty` + 30s throttled `visibilitychange` check |
+| 12 | Low | `web/Dockerfile` grep gate, docs, and expanded test plan | ✅ Fixed |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | First-sync local library wiped if `GET /api/v2/me/library` fails once on startup | ✅ Fixed: added `initialized: boolean` to `LibrarySyncMeta` (preserved `false` on error, set `true` only after clean reconcile) |
+| 2 | High | In-flight cloud responses after sign-out could re-populate `localStorage`/IDB | ✅ Fixed: added `if (signedOut) return` after every async boundary before writing storage |
+| 3 | High | Cross-tab races in `reconcileOnStartup`, `checkRemoteLibraryIfVisible`, and 412 merge branch | ✅ Fixed: Web Lock around commit phases, re-read `syncMeta` before writing, preserve `seq`, bump revision on visibility sync |
+| 4 | High | Legacy `LibraryLocalStorageMigrationAdapter` could leak `excalidraw-library` across users before wipe | ✅ Fixed: removed `migrationAdapter` from `app-integration.patch` + non-empty legacy seed in E2E #31 |
+| 5 | Medium | Expired sign-in (`401`) on startup exposed previous local IDB shapes | ✅ Fixed: returns `[]` when `getCurrentUser()` fails with `401` |
+| 6 | Medium | `getCloudLibrary()` coerced malformed non-array `libraryItems` JSON to `[]` | ✅ Fixed: throws `CloudLibraryError` (and rejects missing `ETag`) |
+| 7 | Medium | `flushCloudLibraryNow({ keepalive: true })` dropped `keepalive` on queued reflush; `signOut()` could falsely prompt during follow-up flush | ✅ Fixed: tracks `reflushKeepalive`; `signOut()` loops flush while `hasPendingLibraryChanges()` |
+| 8 | Medium | `libraryItemContentKey` omitted `name` for non-empty items | ✅ Fixed: includes `name: item.name ?? ""` + unit test |
+| 9 | Medium | `putLibrary` extra `getProperties` round-trip for strong ETags & buffering 10 MiB before stale 412 | ✅ Fixed: pre-checks `ifNoneMatch`/non-strong `ifMatch` and forwards strong quoted ETags directly |
+| 10 | Low | Unused `markPendingLibraryUrlImport` export | ✅ Removed |
+| 11 | Low | `pendingKeepalive` not cleared on `400`/`413`/`401` | ✅ Fixed |
+| 12 | Low | `pendingUrlImport` sticky on failed/cancelled `#addLibrary=` | 📝 Noted (clears on next save) |
+| 13 | Low | `onStorage` did not await `initialLoadPromise` or check `signedOut` | ✅ Fixed |
+| 14 | Low | `stableJson` CPU note for near-5,000-item libraries | 📝 Noted as acceptable for typical personal libraries |
+| 15 | Low | Missing/empty `ETag` header in `getCloudLibrary()` | ✅ Fixed (throws `CloudLibraryError`) |
+| 16 | Low | E2E cleanup: no-op `evaluate`, assert IDB empty after sign-out, non-empty legacy `excalidraw-library` seed | ✅ Fixed in `e2e/drawings.mjs` |
+| 17 | Low | Additional unit test coverage | ✅ Added `name` in `libraryItemContentKey` test (backend 45/45, Azurite OK, Vitest 26/26) |
+| 18 | Low | `README.md` `How it works → My drawings` omitted version history & cloud shape libraries | ✅ Fixed |

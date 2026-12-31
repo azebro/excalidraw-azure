@@ -36,6 +36,8 @@ const routes = [
   { method: "PATCH", re: new RegExp(`^${API}/files/${ID}/timestamp$`), handler: touchFlatFile },
   // Per-user drawings library (requires an authenticated user).
   { method: "GET", re: new RegExp(`^${API}/me$`), auth: true, handler: getMe },
+  { method: "GET", re: new RegExp(`^${API}/me/library/?$`), auth: true, handler: getLibrary },
+  { method: "PUT", re: new RegExp(`^${API}/me/library/?$`), auth: true, kind: "library", handler: putLibrary },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, handler: listDrawings },
   { method: "POST", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, kind: "drawing", handler: createDrawing },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: getDrawing },
@@ -61,6 +63,8 @@ const USER_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
 const VERSION_ID_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?Z$/;
 const MAX_NAME_LENGTH = 120;
 const MAX_VERSIONS = 50;
+const MAX_LIBRARY_ITEMS = 5000;
+const DEFAULT_LIBRARY_LIMIT = 10 * 1024 * 1024;
 const DEFAULT_NAME = "Untitled drawing";
 const META_LIMIT = 8 * 1024;
 
@@ -103,6 +107,7 @@ export function getUser(req, devUserId) {
 }
 
 export function createApiHandler({ store, limits, budget, logger = console, devUserId }) {
+  const effectiveLimits = { library: DEFAULT_LIBRARY_LIMIT, ...limits };
   const workspaces = createWorkspaceService(store);
   return async function handle(req, res) {
     const url = new URL(req.url, "http://localhost");
@@ -129,7 +134,7 @@ export function createApiHandler({ store, limits, budget, logger = console, devU
       json(res, 401, { error: "Unauthorized" });
       return true;
     }
-    const limit = route.kind === "meta" ? META_LIMIT : route.kind ? limits[route.kind] : 0;
+    const limit = route.kind === "meta" ? META_LIMIT : route.kind ? effectiveLimits[route.kind] : 0;
     const ctx = { req, res, store, workspaces, logger, limit, budget, user, query: url.searchParams, heldBytes: 0 };
     try {
       await route.handler(ctx, ...params);
@@ -140,11 +145,14 @@ export function createApiHandler({ store, limits, budget, logger = console, devU
         const { retryAfter, ...extra } = err.body;
         json(res, err.status, { error: err.message, ...extra });
       } else if (err instanceof PayloadTooLarge) {
+        if (!req.complete) req.resume();
         json(res, 413, { error: "Payload Too Large", error_class: "RequestTooLargeError" });
       } else if (err instanceof BadRequest) {
+        if (!req.complete) req.resume();
         json(res, 400, { error: err.message });
       } else if (err instanceof PreconditionFailedError) {
-        json(res, 412, { error: "Drawing was changed elsewhere" });
+        if (!req.complete) req.resume();
+        json(res, 412, { error: err.message || "Drawing was changed elsewhere" });
       } else if (err instanceof AlreadyExistsError) {
         json(res, 409, { error: err.message });
       } else if (err instanceof ServerBusy) {
@@ -228,6 +236,7 @@ async function touchFlatFile(ctx, id) {
 // --- per-user drawings ----------------------------------------------------------
 
 const drawingsPrefix = (user) => `users/${user.id}/drawings/`;
+const libraryBlobName = (user) => `users/${user.id}/library.json`;
 
 const normalizeEtag = (etag) => String(etag ?? "").trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
 
@@ -402,6 +411,117 @@ async function readScene(ctx) {
 
 async function getMe({ res, user }) {
   json(res, 200, { id: user.id, name: user.name });
+}
+
+async function getLibrary({ res, store, user }) {
+  const blob = await store.openRead(libraryBlobName(user));
+  if (!blob) return json(res, 404, { error: "Library not found" });
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": blob.length,
+    "Cache-Control": "no-store",
+    ETag: blob.etag,
+    "X-Library-Updated-At": new Date(blob.lastModified ?? Date.now()).toISOString(),
+  });
+  await pipeline(blob.stream, res);
+}
+
+async function readLibrary(ctx) {
+  const body = await readBody(ctx);
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    throw new BadRequest("Body must be Excalidraw library JSON with a libraryItems array");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.libraryItems)) {
+    throw new BadRequest("Body must be Excalidraw library JSON with a libraryItems array");
+  }
+  if (parsed.libraryItems.length > MAX_LIBRARY_ITEMS) {
+    throw new BadRequest(`Library may contain at most ${MAX_LIBRARY_ITEMS} items`);
+  }
+  for (const item of parsed.libraryItems) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      Array.isArray(item) ||
+      typeof item.id !== "string" ||
+      !item.id.trim() ||
+      item.id.length > 128 ||
+      !Array.isArray(item.elements) ||
+      !item.elements.every((el) => el && typeof el === "object" && !Array.isArray(el))
+    ) {
+      throw new BadRequest("Body must be Excalidraw library JSON with a libraryItems array");
+    }
+  }
+  return { body, itemCount: parsed.libraryItems.length };
+}
+
+async function putLibrary(ctx) {
+  const { req, res, store, user } = ctx;
+  const ifMatch = req.headers["if-match"];
+  const ifNoneMatch = req.headers["if-none-match"];
+  if (ifMatch !== undefined && ifNoneMatch !== undefined) {
+    throw new BadRequest("Cannot specify both If-Match and If-None-Match");
+  }
+  if (ifNoneMatch !== undefined && (typeof ifNoneMatch !== "string" || ifNoneMatch.trim() !== "*")) {
+    throw new BadRequest('Only If-None-Match: "*" is supported');
+  }
+  if (ifMatch !== undefined && (typeof ifMatch !== "string" || ifMatch.trim() === "")) {
+    throw new BadRequest("If-Match header must not be empty");
+  }
+
+  const blobName = libraryBlobName(user);
+  const trimmedIfMatch = typeof ifMatch === "string" ? ifMatch.trim() : "";
+  const isStrongQuotedIfMatch = /^"[^"]+"$/.test(trimmedIfMatch);
+
+  // Fast-fail preconditions before buffering up to 10 MiB into UploadBudget;
+  // conditional headers are still passed to store.put for atomicity.
+  if (ifNoneMatch !== undefined) {
+    if (await store.exists(blobName)) {
+      throw new PreconditionFailedError("Library was changed elsewhere");
+    }
+  } else if (ifMatch !== undefined && trimmedIfMatch !== "*" && !isStrongQuotedIfMatch) {
+    const current = await store.getProperties(blobName);
+    if (!current || normalizeEtag(trimmedIfMatch) !== normalizeEtag(current.etag)) {
+      throw new PreconditionFailedError("Library was changed elsewhere");
+    }
+  }
+
+  const { body, itemCount } = await readLibrary(ctx);
+  let etag;
+  if (ifNoneMatch !== undefined) {
+    etag = await store.put(blobName, body, { ifNotExists: true, contentType: "application/json" });
+    if (!etag) throw new PreconditionFailedError("Library was changed elsewhere");
+  } else if (ifMatch !== undefined) {
+    try {
+      if (trimmedIfMatch === "*") {
+        etag = await store.put(blobName, body, { ifMatch: "*", contentType: "application/json" });
+      } else if (isStrongQuotedIfMatch) {
+        etag = await store.put(blobName, body, { ifMatch: trimmedIfMatch, contentType: "application/json" });
+      } else {
+        const current = await store.getProperties(blobName);
+        if (!current || normalizeEtag(trimmedIfMatch) !== normalizeEtag(current.etag)) {
+          throw new PreconditionFailedError("Library was changed elsewhere");
+        }
+        etag = await store.put(blobName, body, { ifMatch: current.etag, contentType: "application/json" });
+      }
+    } catch (err) {
+      if (err instanceof PreconditionFailedError) {
+        throw new PreconditionFailedError("Library was changed elsewhere");
+      }
+      throw err;
+    }
+  } else {
+    etag = await store.put(blobName, body, { contentType: "application/json" });
+  }
+  res.setHeader("ETag", etag);
+  json(res, 200, {
+    itemCount,
+    size: body.length,
+    etag,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 async function listDrawings({ res, store, workspaces, user }) {

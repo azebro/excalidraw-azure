@@ -176,7 +176,7 @@ verification of any example environment.
 | Interactive Entra sign-in | Sign in and confirm the editor opens |
 | Live collaboration | Share → Live collaboration; join from a second signed-in private window and edit both ways |
 | Export-to-link | Close tabs, reopen the link and confirm the drawing loads; check blobs in `excalidraw` |
-| My drawings and workspaces | Save, autosave, open elsewhere; create workspace, New drawing here, move (including drag), delete; **History** preview/restore/open-as-copy and **Recently deleted** restore |
+| My drawings and workspaces | Save, autosave, open elsewhere; create workspace, New drawing here, move (including drag), delete; **History** preview/restore/open-as-copy and **Recently deleted** restore; custom shape library sync across browsers |
 
 ### Quick health check
 
