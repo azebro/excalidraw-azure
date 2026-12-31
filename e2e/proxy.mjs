@@ -13,6 +13,12 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
   ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json", ".wasm": "application/wasm" };
 
 const server = http.createServer((req, res) => {
+  const pathname = new URL(req.url, "http://x").pathname;
+  if (pathname === "/.auth/logout") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    res.end("<!doctype html><title>Signed out</title><h1>Signed out</h1>");
+    return;
+  }
   if (req.url.startsWith("/api/v2/") || req.url.startsWith("/socket.io/")) {
     const p = http.request({ ...BACKEND, method: req.method, path: req.url, headers: req.headers }, (r) => {
       res.writeHead(r.statusCode, r.headers);
@@ -21,7 +27,7 @@ const server = http.createServer((req, res) => {
     p.on("error", () => { res.writeHead(502); res.end(); });
     return req.pipe(p);
   }
-  let file = path.join(root, decodeURIComponent(new URL(req.url, "http://x").pathname));
+  let file = path.join(root, decodeURIComponent(pathname));
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(root, "index.html");
   res.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream" });
   fs.createReadStream(file).pipe(res);

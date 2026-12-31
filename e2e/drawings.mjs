@@ -586,6 +586,408 @@ try {
   results.deleteWithDrawings = true;
   await w.screenshot({ path: "drawings-w.png" });
 
+  // 17. Signed-in user display & graceful fallback when /api/v2/me fails or is empty.
+  step("17. Signed-in user badge & /api/v2/me fallback");
+  const openMenu = async (p) => {
+    await p.getByTestId("main-menu-trigger").click();
+    await p.getByTestId("cloud-drawings-menu-item").waitFor();
+  };
+  await closeDialog(w);
+  await openDialog(w);
+  await w.getByTestId("cloud-drawings-account").waitFor();
+  assert.equal((await w.getByTestId("cloud-drawings-user").innerText()).trim(), "Local developer");
+  assert.equal(await w.getByTestId("cloud-drawings-signout").isEnabled(), true);
+  await closeDialog(w);
+  await openMenu(w);
+  assert.equal((await w.getByTestId("cloud-drawings-menu-user").innerText()).trim(), "Local developer");
+  assert.equal(await w.getByTestId("cloud-drawings-menu-signout").isVisible(), true);
+  await w.keyboard.press("Escape");
+
+  const uErrCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const uErr = await uErrCtx.newPage();
+  uErr.on("pageerror", (e) => errors.push(`uErr: ${e.message}`));
+  await uErr.route("**/api/v2/me", (route) =>
+    route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) }),
+  );
+  await uErr.goto(BASE + "/");
+  await uErr.waitForSelector("canvas", { timeout: 20000 });
+  await uErr.waitForTimeout(1000);
+  await openDialog(uErr);
+  assert.equal((await uErr.getByTestId("cloud-drawings-user").innerText()).trim(), "Signed in");
+  assert.equal(await uErr.getByTestId("cloud-drawings-signout").isEnabled(), true);
+  await closeDialog(uErr);
+  await openMenu(uErr);
+  assert.equal(await uErr.getByTestId("cloud-drawings-menu-user").count(), 0);
+  assert.equal(await uErr.getByTestId("cloud-drawings-menu-signout").isVisible(), true);
+  await uErrCtx.close();
+
+  const uEmptyCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const uEmpty = await uEmptyCtx.newPage();
+  uEmpty.on("pageerror", (e) => errors.push(`uEmpty: ${e.message}`));
+  await uEmpty.route("**/api/v2/me", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ id: "11111111-2222-3333-4444-555555555555", name: "" }),
+    }),
+  );
+  await uEmpty.goto(BASE + "/");
+  await uEmpty.waitForSelector("canvas", { timeout: 20000 });
+  await uEmpty.waitForTimeout(1000);
+  await openDialog(uEmpty);
+  assert.equal((await uEmpty.getByTestId("cloud-drawings-user").innerText()).trim(), "Signed in");
+  assert.equal(await uEmpty.getByTestId("cloud-drawings-signout").isEnabled(), true);
+  await closeDialog(uEmpty);
+  await openMenu(uEmpty);
+  assert.equal(await uEmpty.getByTestId("cloud-drawings-menu-user").count(), 0);
+  await uEmptyCtx.close();
+  results.userBadgeAndFallback = true;
+
+  // 18. Mobile viewport menu status indicator (trigger hidden on mobile).
+  step("18. Mobile menu autosave status indicator");
+  const mobileCtx = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  const m = await mobileCtx.newPage();
+  m.on("pageerror", (e) => errors.push(`M: ${e.message}`));
+  await m.goto(BASE + "/");
+  await m.waitForSelector("canvas", { timeout: 20000 });
+  await m.waitForTimeout(1200);
+  assert.equal(await trigger(m).count(), 0, "top-right trigger is hidden on mobile");
+  const drawMobile = async (x, y) => {
+    await m.mouse.click(350, 740);
+    await m.keyboard.press("r");
+    await m.mouse.move(x, y);
+    await m.mouse.down();
+    await m.mouse.move(x + 80, y + 60, { steps: 6 });
+    await m.mouse.up();
+    await m.keyboard.press("Escape");
+    await m.waitForTimeout(300);
+  };
+  await drawMobile(100, 220);
+  await openMenu(m);
+  await m.getByTestId("cloud-drawings-menu-item").click();
+  await m.locator(".CloudDrawingsDialog").waitFor();
+  await m.locator(".CloudDrawingsDialog__save input").fill("Mobile plan");
+  await m.getByRole("button", { name: "Save to My drawings" }).click();
+  await m.locator('[data-testid="cloud-drawings-current"]').filter({ hasText: /Saved/ }).waitFor({ timeout: 10000 });
+  const mobileDrawing = await drawingByName(m, "Mobile plan");
+  await m.keyboard.press("Escape");
+  await m.locator(".CloudDrawingsDialog").waitFor({ state: "detached" });
+  await openMenu(m);
+  assert.equal((await m.getByTestId("cloud-drawings-menu-status").innerText()).trim(), "Saved");
+  await m.keyboard.press("Escape");
+  await m.evaluate(async (id) => {
+    const res = await fetch(`/api/v2/me/drawings/${id}`);
+    const scene = await res.json();
+    scene.elements = [...scene.elements, { ...scene.elements[0], id: "other-mobile-el", x: 10, version: 1 }];
+    await fetch(`/api/v2/me/drawings/${id}`, { method: "PUT", headers: { "If-Match": "*" }, body: JSON.stringify(scene) });
+  }, mobileDrawing.id);
+  await drawMobile(140, 340);
+  await m.waitForTimeout(3000);
+  await openMenu(m);
+  const mobileStatus = m.getByTestId("cloud-drawings-menu-status");
+  assert.equal((await mobileStatus.innerText()).trim(), "Conflict");
+  assert.match((await mobileStatus.getAttribute("class")) ?? "", /CloudDrawingsMenuItem__status--problem/);
+  await mobileCtx.close();
+  results.mobileMenuStatus = true;
+
+  // 19. Keepalive flush (small vs large >56 KiB) + reload ETag reconciliation.
+  step("19. Keepalive flush and reload ETag reconciliation");
+  const kCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await kCtx.addInitScript(() => {
+    window.__putLog = [];
+    window.__lastKeepaliveMarker = null;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      try {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const parsed = new URL(url, window.location.origin);
+        const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+        if (method === "PUT" && /^\/api\/v2\/me\/drawings\/[^/]+$/.test(parsed.pathname)) {
+          window.__putLog.push({
+            pathname: parsed.pathname,
+            keepalive: Boolean(init?.keepalive),
+            bodyLength: typeof init?.body === "string" ? init.body.length : 0,
+          });
+          if (init?.keepalive) {
+            window.__lastKeepaliveMarker = localStorage.getItem("excalidraw-azure-pending-keepalive");
+          }
+        }
+      } catch {}
+      return origFetch(input, init);
+    };
+    window.__setHidden = (hidden) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+  });
+  const k = await kCtx.newPage();
+  k.on("pageerror", (e) => errors.push(`K: ${e.message}`));
+  await k.goto(BASE + "/");
+  await k.waitForSelector("canvas", { timeout: 20000 });
+  await k.waitForTimeout(1200);
+
+  await draw(k, 300, 250);
+  const kaSmall = await saveAs(k, "Keepalive small");
+  const kaSmallBefore = (await storedIds(k, kaSmall.id)).length;
+  await k.evaluate(() => { window.__putLog = []; });
+  await draw(k, 520, 250);
+  await k.evaluate(() => window.__setHidden(true));
+  await k.waitForFunction(() => window.__putLog.length > 0, null, { timeout: 8000 });
+  const smallLog = await k.evaluate(() => window.__putLog);
+  assert.equal(smallLog[0].keepalive, true, "small scene flush must set keepalive: true");
+  await waitForTrigger(k, /Keepalive small.*Saved/);
+  assert.equal((await storedIds(k, kaSmall.id)).length, kaSmallBefore + 1);
+  await k.evaluate(() => window.__setHidden(false));
+
+  // Large scene (>56 KiB): keepalive must NOT be set.
+  const largeText = "L".repeat(62000);
+  const kaLarge = await createDrawingVia(k, "Keepalive large", null, [
+    {
+      id: "large-el-1",
+      type: "text",
+      x: 100,
+      y: 100,
+      width: 200,
+      height: 40,
+      angle: 0,
+      strokeColor: "#1e1e1e",
+      backgroundColor: "transparent",
+      fillStyle: "solid",
+      strokeWidth: 2,
+      strokeStyle: "solid",
+      roughness: 1,
+      opacity: 100,
+      groupIds: [],
+      frameId: null,
+      index: "a0",
+      roundness: null,
+      seed: 1,
+      version: 1,
+      versionNonce: 1,
+      isDeleted: false,
+      boundElements: null,
+      updated: 1,
+      link: null,
+      locked: false,
+      text: largeText,
+      fontSize: 16,
+      fontFamily: 1,
+      textAlign: "left",
+      verticalAlign: "top",
+      containerId: null,
+      originalText: largeText,
+      autoResize: true,
+      lineHeight: 1.25,
+    },
+  ]);
+  await openDialog(k);
+  await k.getByTitle('Open "Keepalive large"').click();
+  await waitForTrigger(k, /Keepalive large.*Saved/);
+  const kaLargeBefore = (await storedIds(k, kaLarge.id)).length;
+  await k.evaluate(() => { window.__putLog = []; });
+  await draw(k, 520, 420);
+  await k.evaluate(() => window.__setHidden(true));
+  await k.waitForFunction(() => window.__putLog.length > 0, null, { timeout: 8000 });
+  const largeLog = await k.evaluate(() => window.__putLog);
+  assert.equal(largeLog[0].keepalive, false, "large scene (>56 KiB) must NOT set keepalive");
+  assert.ok(largeLog[0].bodyLength > 56 * 1024);
+  await waitForTrigger(k, /Keepalive large.*Saved/);
+  assert.equal((await storedIds(k, kaLarge.id)).length, kaLargeBefore + 1);
+  await k.evaluate(() => window.__setHidden(false));
+
+  // Multi-byte UTF-8 scene: UTF-16 .length <= 56 KiB, UTF-8 byteLength > 56 KiB.
+  const utf8Text = "界".repeat(25000); // 25,000 chars = 75,000 UTF-8 bytes
+  assert.ok(utf8Text.length < 56 * 1024 && Buffer.byteLength(utf8Text, "utf8") > 56 * 1024);
+  await createDrawingVia(k, "Keepalive UTF8", null, [
+    {
+      id: "utf8-el-1",
+      type: "text",
+      x: 100,
+      y: 100,
+      width: 200,
+      height: 40,
+      angle: 0,
+      strokeColor: "#1e1e1e",
+      backgroundColor: "transparent",
+      fillStyle: "solid",
+      strokeWidth: 2,
+      strokeStyle: "solid",
+      roughness: 1,
+      opacity: 100,
+      groupIds: [],
+      frameId: null,
+      index: "a0",
+      roundness: null,
+      seed: 1,
+      version: 1,
+      versionNonce: 1,
+      isDeleted: false,
+      boundElements: null,
+      updated: 1,
+      link: null,
+      locked: false,
+      text: utf8Text,
+      fontSize: 16,
+      fontFamily: 1,
+      textAlign: "left",
+      verticalAlign: "top",
+      containerId: null,
+      originalText: utf8Text,
+      autoResize: true,
+      lineHeight: 1.25,
+    },
+  ]);
+  await openDialog(k);
+  await k.getByTitle('Open "Keepalive UTF8"').click();
+  await waitForTrigger(k, /Keepalive UTF8.*Saved/);
+  await k.evaluate(() => { window.__putLog = []; });
+  await draw(k, 520, 460);
+  await k.evaluate(() => window.__setHidden(true));
+  await k.waitForFunction(() => window.__putLog.length > 0, null, { timeout: 8000 });
+  const utf8Log = await k.evaluate(() => window.__putLog);
+  assert.equal(utf8Log[0].keepalive, false, "multi-byte UTF-8 scene (>56 KiB bytes) must NOT set keepalive");
+  await waitForTrigger(k, /Keepalive UTF8.*Saved/);
+  await k.evaluate(() => window.__setHidden(false));
+
+  // Reload ETag reconciliation: simulate keepalive PUT landing after unload
+  // (localStorage still has baseEtag E1 + pending marker while server has E2).
+  await openDialog(k);
+  await k.getByRole("button", { name: "New blank drawing" }).click();
+  await waitForTrigger(k, /^\s*My drawings\s*$/);
+  await draw(k, 280, 250);
+  const rec = await saveAs(k, "Reconcile OK");
+  const activeBefore = await k.evaluate(() => localStorage.getItem("excalidraw-azure-active-drawing"));
+  const baseEtag = JSON.parse(activeBefore).etag;
+  await k.evaluate(() => { window.__lastKeepaliveMarker = null; });
+  await draw(k, 500, 250);
+  await k.evaluate(() => window.__setHidden(true));
+  await waitForTrigger(k, /Reconcile OK.*Saved/);
+  const savedMarker = await k.evaluate(() => window.__lastKeepaliveMarker);
+  assert.ok(savedMarker, "keepalive marker was persisted before PUT");
+  const serverAfter = await drawingByName(k, "Reconcile OK");
+  assert.notEqual(serverAfter.etag.replace(/^"|"$/g, ""), baseEtag.replace(/^"|"$/g, ""));
+  await k.evaluate(([activeJson, markerJson]) => {
+    localStorage.setItem("excalidraw-azure-active-drawing", activeJson);
+    localStorage.setItem("excalidraw-azure-pending-keepalive", markerJson);
+  }, [activeBefore, savedMarker]);
+  await k.reload();
+  await k.waitForSelector("canvas", { timeout: 20000 });
+  await k.waitForFunction(
+    () => localStorage.getItem("excalidraw-azure-pending-keepalive") === null,
+    null,
+    { timeout: 10000 },
+  );
+  assert.match(await triggerText(k), /Reconcile OK.*Saved/, "landed keepalive save must reconcile without false Conflict");
+  assert.equal(await k.evaluate(() => localStorage.getItem("excalidraw-azure-pending-keepalive")), null);
+  assert.equal(
+    await k.evaluate(() =>
+      JSON.parse(localStorage.getItem("excalidraw-azure-active-drawing")).etag.replace(/^"|"$/g, ""),
+    ),
+    serverAfter.etag.replace(/^"|"$/g, ""),
+  );
+
+  // Genuine external edit with stale marker MUST still produce Conflict.
+  await k.evaluate(async (id) => {
+    const res = await fetch(`/api/v2/me/drawings/${id}`);
+    const scene = await res.json();
+    scene.elements = scene.elements.slice(0, 1);
+    await fetch(`/api/v2/me/drawings/${id}`, { method: "PUT", headers: { "If-Match": "*" }, body: JSON.stringify(scene) });
+  }, rec.id);
+  await k.evaluate(([activeJson, markerJson]) => {
+    localStorage.setItem("excalidraw-azure-active-drawing", activeJson);
+    localStorage.setItem("excalidraw-azure-pending-keepalive", markerJson);
+  }, [activeBefore, savedMarker]);
+  await k.reload();
+  await k.waitForSelector("canvas", { timeout: 20000 });
+  await k.waitForFunction(
+    () => localStorage.getItem("excalidraw-azure-pending-keepalive") === null,
+    null,
+    { timeout: 10000 },
+  );
+  await draw(k, 740, 250);
+  await waitForTrigger(k, /Reconcile OK.*Conflict/);
+  assert.equal(await k.evaluate(() => localStorage.getItem("excalidraw-azure-pending-keepalive")), null);
+  results.keepaliveAndReconciliation = true;
+
+  // 20. Sign-out flows: unsaved conflict cancel, pending flush, unlinked canvas.
+  step("20. Sign-out flows");
+  // 20a. Unsaved conflict -> dismiss confirm keeps user signed in and linked.
+  let signOutPrompt = "";
+  k.once("dialog", (d) => { signOutPrompt = d.message(); d.dismiss(); });
+  await openDialog(k);
+  await k.getByTestId("cloud-drawings-signout").click();
+  await k.waitForTimeout(500);
+  assert.match(signOutPrompt, /could not be saved.*Sign out anyway/);
+  assert.ok(!k.url().includes("/.auth/logout"));
+  assert.ok(await k.evaluate(() => localStorage.getItem("excalidraw-azure-active-drawing")) !== null);
+
+  // 20b. Pending edit on a linked drawing -> flushes, clears active link &
+  //      local canvas, and navigates to /.auth/logout with no prompt.
+  await k.getByRole("button", { name: "Load saved version" }).click();
+  await waitForTrigger(k, /Reconcile OK.*Saved/);
+  const beforeSignOutCount = (await storedIds(k, rec.id)).length;
+  let unexpectedDialog = null;
+  const onUnexpected = (d) => { unexpectedDialog = d.message(); d.dismiss(); };
+  k.on("dialog", onUnexpected);
+  await draw(k, 320, 480);
+  await openDialog(k);
+  await Promise.all([
+    k.waitForURL(/\/\.auth\/logout\?post_logout_redirect_uri=\/$/, { timeout: 10000 }),
+    k.getByTestId("cloud-drawings-signout").click(),
+  ]);
+  k.off("dialog", onUnexpected);
+  assert.equal(unexpectedDialog, null, "sign-out with flushable edits must not prompt");
+  assert.match(await k.locator("body").innerText(), /Signed out/);
+  await k.goto(BASE + "/");
+  await k.waitForSelector("canvas", { timeout: 20000 });
+  assert.equal((await storedIds(k, rec.id)).length, beforeSignOutCount + 1, "pending edit flushed before sign-out");
+  assert.equal(await k.evaluate(() => localStorage.getItem("excalidraw-azure-active-drawing")), null);
+  assert.equal(await k.evaluate(() => localStorage.getItem("excalidraw-azure-pending-keepalive")), null);
+  assert.ok(
+    !(await k.evaluate(() => localStorage.getItem("excalidraw-state") ?? "")).includes("Reconcile OK"),
+    "signed-out drawing name must not remain in excalidraw-state",
+  );
+  assert.equal(
+    await k.evaluate(() => {
+      const raw = localStorage.getItem("excalidraw");
+      return raw ? JSON.parse(raw).filter((e) => !e.isDeleted).length : 0;
+    }),
+    0,
+    "local canvas must be cleared on sign-out",
+  );
+
+  // 20c. Unlinked non-empty canvas via Main Menu Sign out.
+  await draw(k, 300, 300);
+  let unlinkedPrompt = "";
+  k.once("dialog", (d) => { unlinkedPrompt = d.message(); d.dismiss(); });
+  await openMenu(k);
+  await k.getByTestId("cloud-drawings-menu-signout").click();
+  await k.waitForTimeout(500);
+  assert.match(unlinkedPrompt, /not saved to My drawings.*Sign out anyway/);
+  assert.ok(!k.url().includes("/.auth/logout"));
+  k.once("dialog", (d) => d.accept());
+  await openMenu(k);
+  await Promise.all([
+    k.waitForURL(/\/\.auth\/logout\?post_logout_redirect_uri=\/$/, { timeout: 10000 }),
+    k.getByTestId("cloud-drawings-menu-signout").click(),
+  ]);
+  await k.goto(BASE + "/");
+  await k.waitForSelector("canvas", { timeout: 20000 });
+  assert.ok(
+    !(await k.evaluate(() => localStorage.getItem("excalidraw-state") ?? "")).includes("Reconcile OK"),
+    "excalidraw-state must not retain previous drawing name",
+  );
+  assert.equal(
+    await k.evaluate(() => {
+      const raw = localStorage.getItem("excalidraw");
+      return raw ? JSON.parse(raw).filter((e) => !e.isDeleted).length : 0;
+    }),
+    0,
+    "unlinked local canvas must be cleared on sign-out",
+  );
+  await kCtx.close();
+  results.signOutFlows = true;
+
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });
 } catch (err) {

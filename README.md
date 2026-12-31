@@ -27,8 +27,13 @@ Browser ──HTTPS──> ACA ingress ──> Easy Auth (Entra ID) ──> web 
 - **backend**: Socket.IO collaboration relay plus the storage API, writing
   to Blob with a managed identity. There are no keys or passwords.
 - **My drawings**: a per-user cloud library. Save the canvas once and it
-  autosaves to Blob from then on; open it from any browser you sign in
-  from. It's scoped to your Entra identity. Group drawings into personal
+  autosaves to Blob from then on (including `keepalive` flushes on tab
+  hide/unload for small scenes); open it from any browser you sign in
+  from. It's scoped to your Entra identity, shows your signed-in account
+  with a safe **Sign out** control in both the dialog and main menu
+  (flushing pending edits and clearing local canvas/link state before
+  navigating to `/.auth/logout`), and surfaces autosave status in the
+  main menu for mobile viewports. Group drawings into personal
   **workspaces**; anything not in one shows under **Personal**.
 - Share links and collaboration rooms are end-to-end encrypted in the
   browser, so the server only stores ciphertext. My drawings are stored as
@@ -172,9 +177,10 @@ pwsh -NoProfile -NonInteractive -File scripts/test-scripts.ps1
 
 **Browser E2E** (share link, live collab between 3 browsers, late joiner,
 no service worker; and My drawings: save, autosave, open elsewhere,
-conflict, reload, rename, delete, plus workspaces: create, new drawing
-here, move by menu, drag and drop and bulk, grouping and order, rename,
-delete with unassign or with drawings):
+conflict, reload, rename, delete, workspaces create/move/drag/bulk/group/
+rename/delete, signed-in user badge and `/api/v2/me` fallbacks, mobile
+menu status indicator, `keepalive` flush and reload ETag reconciliation,
+and safe sign-out flows):
 
 1. Build the frontend the same way `web/Dockerfile` does, outside the repo
    (or `docker build --target build web` and copy out
