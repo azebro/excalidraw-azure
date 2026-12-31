@@ -343,6 +343,212 @@ test("drawings: create, list, get, update, rename, delete", async () => {
   assert.equal((await fetch(url, { method: "PUT", headers: as(ALICE), body: scene(5) })).status, 404);
 });
 
+test("drawings: duplicate copies personal and workspace drawings safely", async () => {
+  await withServer(async (call) => {
+    // Personal drawing duplicate.
+    let res = await call(ALICE, "POST", "/me/drawings?name=Roadmap", scene(1));
+    assert.equal(res.status, 201);
+    const orig = res.body;
+
+    res = await call(ALICE, "POST", `/me/drawings/${orig.id}/duplicate`);
+    assert.equal(res.status, 201);
+    const copy = res.body;
+    assert.notEqual(copy.id, orig.id);
+    assert.equal(copy.name, "Roadmap (copy)");
+    assert.equal(copy.workspaceId, null);
+    assert.equal(res.headers.get("etag"), copy.etag);
+    assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${copy.id}`)).body, JSON.parse(scene(1)));
+
+    // Independence: modifying copy does not alter original.
+    await call(ALICE, "PUT", `/me/drawings/${copy.id}`, scene(9), { "if-match": copy.etag });
+    assert.deepEqual((await call(ALICE, "GET", `/me/drawings/${orig.id}`)).body, JSON.parse(scene(1)));
+
+    // Missing & cross-user isolation.
+    assert.equal((await call(BOB, "POST", `/me/drawings/${orig.id}/duplicate`)).status, 404);
+    assert.equal((await call(ALICE, "POST", "/me/drawings/nonexistent/duplicate")).status, 404);
+
+    // Workspace drawing inherits workspaceId.
+    const ws = (await call(ALICE, "POST", "/me/workspaces", { name: "Product" })).body;
+    const wsOrig = (await call(ALICE, "POST", `/me/drawings?name=Spec&workspaceId=${ws.id}`, scene(2))).body;
+    res = await call(ALICE, "POST", `/me/drawings/${wsOrig.id}/duplicate`);
+    assert.equal(res.status, 201);
+    const wsCopy = res.body;
+    assert.equal(wsCopy.workspaceId, ws.id);
+    assert.equal(wsCopy.name, "Spec (copy)");
+
+    // UTF-16 surrogate pair boundary (112 ASCII + 🚀 = 114 code units, suffix " (copy)" = 7).
+    const emojiName = `${"a".repeat(112)}🚀`;
+    const emojiOrig = (
+      await call(ALICE, "POST", `/me/drawings?name=${encodeURIComponent(emojiName)}`, scene(3))
+    ).body;
+    res = await call(ALICE, "POST", `/me/drawings/${emojiOrig.id}/duplicate`);
+    assert.equal(res.status, 201);
+    const emojiCopy = res.body;
+    assert.equal(emojiCopy.name, `${"a".repeat(112)} (copy)`);
+    assert.ok(emojiCopy.name.length <= 120);
+  });
+
+  // Deleting workspace (deleteMode: "delete") -> 409 before opening source stream.
+  let failId = "";
+  const memStore2 = createMemoryStore();
+  const failingStore = {
+    ...memStore2,
+    async delete(name) {
+      if (failId && name.endsWith(`/${failId}`)) throw new Error("transient delete failure");
+      return memStore2.delete(name);
+    },
+  };
+  await withServer(
+    async (call2) => {
+      const ws2 = (await call2(ALICE, "POST", "/me/workspaces", { name: "Temp" })).body;
+      const d1 = (await call2(ALICE, "POST", `/me/drawings?name=A&workspaceId=${ws2.id}`, scene(4))).body;
+      const d2 = (await call2(ALICE, "POST", `/me/drawings?name=B&workspaceId=${ws2.id}`, scene(5))).body;
+      failId = d1.id;
+      // Force deleteMode: "delete" by failing the first delete attempt.
+      const rawDel = await call2(ALICE, "DELETE", `/me/workspaces/${ws2.id}?drawings=delete`);
+      assert.equal(rawDel.status, 500);
+      const dupFrozen = await call2(ALICE, "POST", `/me/drawings/${d2.id}/duplicate`);
+      assert.equal(dupFrozen.status, 409);
+    },
+    { store: failingStore },
+  );
+});
+
+test("drawings: duplicate enforces drawing size limit and UploadBudget", async () => {
+  const store = createMemoryStore();
+  const baseUser = ALICE;
+  const big = JSON.stringify({ elements: [], pad: "x".repeat(400) });
+  await store.put(`users/${baseUser}/drawings/oversized`, Buffer.from(big), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Huge") },
+  });
+  await withServer(
+    async (call) => {
+      const res = await call(baseUser, "POST", "/me/drawings/oversized/duplicate");
+      assert.equal(res.status, 413);
+    },
+    { store, drawingLimitBytes: 200 },
+  );
+
+  // UploadBudget exhaustion -> 503 + Retry-After: 2.
+  const store2 = createMemoryStore();
+  const medium = JSON.stringify({ elements: [], pad: "y".repeat(250) });
+  await store2.put(`users/${baseUser}/drawings/med`, Buffer.from(medium), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Medium") },
+  });
+  await withServer(
+    async (call) => {
+      const res = await call(baseUser, "POST", "/me/drawings/med/duplicate");
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "2");
+    },
+    { store: store2, drawingLimitBytes: 1000, uploadBudgetBytes: 100 },
+  );
+});
+
+test("drawings: duplicate rejects negative blob length without throwing RangeError", async () => {
+  const store = createMemoryStore();
+  await store.put(`users/${ALICE}/drawings/neg`, Buffer.from(scene(1)), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Neg") },
+  });
+  const negStore = {
+    ...store,
+    async openRead(name) {
+      const b = await store.openRead(name);
+      if (!b) return null;
+      const errStream = new Readable({
+        read() {},
+        destroy(err, cb) {
+          setImmediate(() => this.emit("error", new Error("async destroy error")));
+          cb(err);
+        },
+      });
+      return { ...b, stream: errStream, length: -1 };
+    },
+  };
+  await withServer(
+    async (call) => {
+      const res = await call(ALICE, "POST", "/me/drawings/neg/duplicate");
+      assert.equal(res.status, 413);
+      // Let setImmediate run to verify async stream destroy error does not crash.
+      await new Promise((r) => setImmediate(r));
+    },
+    { store: negStore },
+  );
+});
+
+test("drawings: duplicate handles premature stream close and releases UploadBudget", async () => {
+  const store = createMemoryStore();
+  await store.put(`users/${ALICE}/drawings/premature`, Buffer.from(scene(1)), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Premature") },
+  });
+  const closedStore = {
+    ...store,
+    async openRead(name) {
+      const b = await store.openRead(name);
+      if (!b) return null;
+      const stream = new Readable({ read() {} });
+      setImmediate(() => stream.emit("close"));
+      return { ...b, stream, length: 50 };
+    },
+  };
+  await withServer(
+    async (call) => {
+      const res = await call(ALICE, "POST", "/me/drawings/premature/duplicate");
+      assert.equal(res.status, 500);
+      // Subsequent small request succeeds (budget was released).
+      const ok = await call(ALICE, "POST", "/me/drawings?name=After", scene(2));
+      assert.equal(ok.status, 201);
+    },
+    { store: closedStore, uploadBudgetBytes: 200 },
+  );
+});
+
+test("drawings: duplicate cleans up new blob if workspace assignment fails", async () => {
+  const baseStore = createMemoryStore();
+  const wsStore = {
+    ...baseStore,
+    async put(name, data, opts) {
+      if (name.endsWith("/workspaces.json")) {
+        throw new Error("simulated index failure");
+      }
+      return baseStore.put(name, data, opts);
+    },
+  };
+  const wsId = "ws-assign-fail";
+  await baseStore.put(
+    `users/${ALICE}/workspaces.json`,
+    Buffer.from(
+      JSON.stringify({
+        version: 1,
+        workspaces: [{ id: wsId, name: "Team", createdAt: "2026-01-01", deleteMode: null }],
+        assignments: { orig1: wsId },
+      }),
+    ),
+    { contentType: "application/json" },
+  );
+  await baseStore.put(`users/${ALICE}/drawings/orig1`, Buffer.from(scene(1)), {
+    contentType: "application/json",
+    metadata: { name: encodeURIComponent("Orig") },
+  });
+  await withServer(
+    async (call) => {
+      const res = await call(ALICE, "POST", "/me/drawings/orig1/duplicate");
+      assert.equal(res.status, 503);
+      const list = await baseStore.list(`users/${ALICE}/drawings/`);
+      assert.deepEqual(
+        list.map((b) => b.name),
+        [`users/${ALICE}/drawings/orig1`],
+        "orphan copy must be deleted when assignNew fails",
+      );
+    },
+    { store: wsStore },
+  );
+});
+
 test("drawings: users are isolated from each other", async () => {
   const res = await fetch(`${base}/api/v2/me/drawings?name=secret`, { method: "POST", headers: as(ALICE), body: scene(1) });
   const { id } = await res.json();

@@ -403,3 +403,54 @@ Code review (before pushing PR):
 | 11 | Low | Fixed `waitForTimeout(3000)` in E2E reload reconciliation and missing multi-byte UTF-8 threshold test | ✅ Fixed: switched to `waitForFunction` on `excalidraw-azure-pending-keepalive === null` and added `Keepalive UTF8` (25,000 CJK chars = 75,000 bytes) test |
 | 12 | Low | `loadPendingKeepalive()` didn't check `Number.isSafeInteger(byteLength) && byteLength >= 0`; `useCloudAutosave.ts` (>1,000 lines) is a future split candidate | ✅ Fixed integer check; 📝 future split noted |
 | 13 | Low | Pre-existing minor nits (`decodeURIComponent` in `e2e/proxy.mjs`, trigger tooltip on `empty`, `blob.text()` round-trip, `FilledButton` aria-disabled styling) | 📝 Accepted as pre-existing / non-blocking |
+
+## Round 13 — Search, sort, duplicate, inline rename, ZIP backup export/import, and canvas append (2026-12-31)
+
+Implemented GitHub Issue #6: added `POST /api/v2/me/drawings/<id>/duplicate`,
+zero-dependency clean-room MIT PKZIP writer/reader (`data/zipBackup.ts`),
+safe non-overlapping canvas append (`components/cloud-drawings/appendScene.ts`),
+modular dialog components (`DrawingRow.tsx`, `BackupImportPreview.tsx`,
+`FileDropActionDialog.tsx`), search/sort/storage summary/inline rename,
+Vitest overlay unit tests wired into `ci.yml`, and E2E sections 21–24.
+(`app-integration.patch` remained untouched.)
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Append calling `loadFromBlob` re-dispatches `excalidraw-azure:scene-file-loaded` and self-aborts | ✅ Fixed: adds `blob` to `ownBlobsRef` before calling `loadFromBlob` |
+| 2 | Critical | `FileDropActionDialog` mounted inside `if (!isOpen) return null` never renders when My drawings is closed | ✅ Fixed: mounted independently in `CloudDrawings.tsx`, resolves `false` on unmount/Esc |
+| 3 | Critical | Append breaks fractional indices, tombstones, `groupIds`, colliding `fileId`s, and negative arrow/rotated bounds | ✅ Fixed in `appendScene.ts` (`getCommonBounds`, unconditional ID/group remapping, tombstone guard, `fileId` dataURL dedup, `syncInvalidIndicesImmutable`) + Vitest |
+| 4 | High | `duplicateDrawing` left open `blob.stream` unguarded across two index reads, missed `blob.length < 0` | ✅ Fixed: single-read `workspaces.assignmentForDuplicate`, `blob.length < 0` guard, immediate `noopError` listener, `ctx.heldBytes` set immediately |
+| 5 | High | UTF-16 surrogate pair split in `" (copy)"` / `" (imported)"` throws `URIError` → HTTP 500 | ✅ Fixed via `truncateUtf16Safe` in `api.js` and `zipBackup.ts` + backend unit test |
+| 6 | High | ZIP reader LFH vs CD `extraLen`, bit-3 Data Descriptor, spoofed EOCD in comments, ZIP64/multi-disk, deflate-bomb single write, fatal UTF-8 | ✅ Fixed: CD sizes, LFH offsets, EOCD commentLen + CDH sig verification, 64 KiB streaming deflate caps, fatal `TextDecoder`, CRC-32 check |
+| 7 | High | `"Personal/"` folder collision, `._*` AppleDouble self-skip, NFD/NFC mismatch, `deleteMode: "delete"` workspace, prototype pollution | ✅ Fixed: reserved folder dedup, strip leading dots, Windows reserved names, NFC normalization, `deleteMode` fallback, `Map`/`Set` everywhere |
+| 8 | High | Inline rename `Escape` closes `<Dialog>`, `draggable` blocks selection, `Enter` + `onBlur` double-PATCHes | ✅ Fixed in `DrawingRow.tsx` (`draggable={!busy && !isEditing}`, `settledRef`, `stopImmediatePropagation` + `escapeSuppressedRef`) |
+| 9 | Medium | `FileDropActionDialog` vs Excalidraw loading overlay; redundant second `window.confirm` when unlinked | ✅ Fixed: z-index above overlay (visually verified), unlinked warning shown in dialog |
+| 10 | Medium | ZIP export `versionMadeBy = 20`, Blob assembly, deferred `revokeObjectURL`, flush before export/duplicate, close guard during backup | ✅ Fixed |
+| 11 | Medium | Standalone file bounds, intra-import collisions, 50-workspace cap policy, `409` race, manifest/unlisted entries | ✅ Fixed in `zipBackup.ts` |
+| 12 | Medium | Search selection pruning, auto-expand collapsed groups on search, mobile row layout, omit summary while loading | ✅ Fixed |
+| 13 | Medium | Verify `DecompressionStream` TS lib and split `CloudDrawingsDialog.tsx` | ✅ Fixed: verified `dom` lib in `tsconfig.json`; extracted `DrawingRow`, `BackupImportPreview`, `FileDropActionDialog` |
+| 14 | Low | Update E2E step #6 for inline rename and add unit tests for ZIP binary/security edge cases | ✅ Fixed in `e2e/drawings.mjs`, `zipBackup.test.ts`, `appendScene.test.ts` |
+| 15 | Low | Deterministic `Name (A–Z)` sort tiebreak and docs/review updates | ✅ Fixed |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `duplicateDrawing` `finally` removed `noopError` listener before calling `blob.stream.destroy()` (async error crash risk) | ✅ Fixed: keeps `noopError` attached when `!consumed` + regression test |
+| 2 | High | `appendScene.ts` fell back to raw imported IDs for dangling `boundElements`, `startBinding`, `endBinding`, and `fileId` | ✅ Fixed: filters/nulls dangling references + regression test |
+| 3 | High | Final `FilledButton` `disabled` cleanup in `BackupImportPreview.tsx` needed rebuild/typecheck/E2E verification | ✅ Verified `disabled?: boolean` in `FilledButton.tsx` and re-ran full build/lint/test/E2E |
+| 4 | Medium | Missing `'close'` handler on `blob.stream` in `duplicateDrawing` could leak `UploadBudget` | ✅ Fixed: rejects on premature `'close'` + regression test |
+| 5 | Medium | `maxTotalBytes` was not aggregated across multiple selected ZIP archives/files | ✅ Fixed: single running `totalDecodedBytes` budget + unit test |
+| 6 | Medium | Inflate cap omitted `cd.uncompressedSize`, inflating lying headers up to 32 MiB | ✅ Fixed: `Math.min(uncompressedSize, entryLimit, remaining)` + unit test |
+| 7 | Medium | `flushActiveIfPending()` resolved silently when active drawing was blocked/unsaved before duplicate or ZIP export | ✅ Fixed: returns sync boolean and prompts before duplicating/exporting a stale server copy |
+| 8 | Medium | E2E step #22 comment claimed pending-edit flush coverage without opening `alphaDoc` | ✅ Fixed: opens `alphaDoc`, draws mid-debounce, duplicates, asserts flushed element |
+| 9 | Low | Duplicate `item.path` in `manifest.json` produced duplicate import candidates | ✅ Fixed: checks `consumed.has(item.path)` + unit test |
+| 10 | Low | `executeBackupImport` swallowed non-409 `createWorkspace` errors | ✅ Fixed: tracks per-workspace error details and short-circuits on `401` |
+| 11 | Low | Concurrent file drop during async `confirmLeavingCanvas()` in `handleFileDropReplace` | ✅ Fixed: guarded with `fileDropBusyRef` |
+| 12 | Low | `appendScene.ts` copied unreferenced image files from `importedFiles` | ✅ Fixed: filters by referenced `fileId`s + regression test |
+| 13 | Low | Pre-existing `normalizeName` NFC note & `req.resume()` on `/duplicate` | 📝 Accepted (nginx enforces 64 MiB body ceiling; pre-existing `normalizeName`) |
+| 14 | Low | UI/a11y polish (`setNotice` after `refresh()`, `…and N more`, `role="status"`, row `aria-label`/`title`, cancel rename on Delete `onMouseDown`, NFC search, `760px` wrap breakpoint) | ✅ Fixed |
+| 15 | Low | `docs/architecture.md` `Future work` still listed `search` | ✅ Fixed |
+| 16 | Low | Regression tests for async destroy error, premature close, `assignNew` failure cleanup, lying CDH, aggregate ZIP cap, duplicate manifest path, dangling refs | ✅ Fixed |

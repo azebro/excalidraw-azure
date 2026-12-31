@@ -33,8 +33,12 @@ Browser ──HTTPS──> ACA ingress ──> Easy Auth (Entra ID) ──> web 
   with a safe **Sign out** control in both the dialog and main menu
   (flushing pending edits and clearing local canvas/link state before
   navigating to `/.auth/logout`), and surfaces autosave status in the
-  main menu for mobile viewports. Group drawings into personal
-  **workspaces**; anything not in one shows under **Personal**.
+  main menu for mobile viewports. Supports search, sort, storage summary,
+  inline rename, server-side duplicate, client-side ZIP backup
+  export/import (with preview, collision copies, and ZIP-bomb guards), and
+  append-vs-replace when dropping `.excalidraw` files onto a canvas. Group
+  drawings into personal **workspaces**; anything not in one shows under
+  **Personal**.
 - Share links and collaboration rooms are end-to-end encrypted in the
   browser, so the server only stores ciphertext. My drawings are stored as
   plain JSON, protected by sign-in, per-user scoping and Azure encryption
@@ -161,7 +165,7 @@ build logs are saved to `scripts/logs/`.
 ## Local development & tests
 
 ```powershell
-cd backend; npm install; npm test                  # 32 unit tests (in-memory store)
+cd backend; npm install; npm test                  # 35 unit tests (in-memory store)
 
 # Integration against Azurite (Blob emulator, pinned in backend/devDependencies):
 ./node_modules/.bin/azurite-blob --location ../.azurite   # separate terminal
@@ -180,7 +184,8 @@ no service worker; and My drawings: save, autosave, open elsewhere,
 conflict, reload, rename, delete, workspaces create/move/drag/bulk/group/
 rename/delete, signed-in user badge and `/api/v2/me` fallbacks, mobile
 menu status indicator, `keepalive` flush and reload ETag reconciliation,
-and safe sign-out flows):
+safe sign-out flows, search/sort/summary/inline rename, duplicate, ZIP
+backup export/import round-trip, and drag-and-drop append vs replace):
 
 1. Build the frontend the same way `web/Dockerfile` does, outside the repo
    (or `docker build --target build web` and copy out

@@ -4,6 +4,7 @@
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 
 import { useAtom } from "../app-jotai";
+import { createCloudDrawing } from "../data/cloudDrawings";
 
 import {
   cloudDrawingsDialogOpenAtom,
@@ -15,6 +16,7 @@ import {
   CloudDrawingsMenuItem,
   CloudDrawingsTrigger,
 } from "./cloud-drawings/CloudDrawingsTrigger";
+import { FileDropActionDialog } from "./cloud-drawings/FileDropActionDialog";
 import { useCloudAutosave } from "./cloud-drawings/useCloudAutosave";
 
 import "./CloudDrawings.scss";
@@ -36,36 +38,49 @@ export const CloudDrawings = ({
   const [isOpen, setOpen] = useAtom(cloudDrawingsDialogOpenAtom);
   const cloud = useCloudAutosave({ excalidrawAPI, isCollaborating });
 
-  if (!isOpen) {
-    return null;
-  }
-
   return (
-    <CloudDrawingsDialog
-      onClose={() => setOpen(false)}
-      active={cloud.active}
-      saveState={cloud.saveState}
-      workspaces={cloud.workspaces}
-      currentUser={cloud.currentUser}
-      signingOut={cloud.signingOut}
-      defaultName={excalidrawAPI.getName() || DEFAULT_NAME}
-      onOpen={cloud.openDrawing}
-      onSaveAsNew={cloud.saveAsNew}
-      onStartBlank={cloud.startBlank}
-      onNewDrawingIn={cloud.newDrawingIn}
-      onRename={cloud.rename}
-      onDelete={cloud.remove}
-      onMove={cloud.moveDrawings}
-      onLoadDrawings={cloud.loadDrawings}
-      onRefreshWorkspaces={cloud.refreshWorkspaces}
-      onRefreshUser={cloud.refreshCurrentUser}
-      onCreateWorkspace={cloud.addWorkspace}
-      onRenameWorkspace={cloud.editWorkspace}
-      onDeleteWorkspace={cloud.removeWorkspace}
-      onDetach={cloud.detach}
-      onRetry={cloud.retry}
-      onResolveConflict={cloud.resolveConflict}
-      onSignOut={cloud.signOut}
-    />
+    <>
+      {isOpen && (
+        <CloudDrawingsDialog
+          onClose={() => setOpen(false)}
+          active={cloud.active}
+          saveState={cloud.saveState}
+          workspaces={cloud.workspaces}
+          currentUser={cloud.currentUser}
+          signingOut={cloud.signingOut}
+          defaultName={excalidrawAPI.getName() || DEFAULT_NAME}
+          onOpen={cloud.openDrawing}
+          onSaveAsNew={cloud.saveAsNew}
+          onStartBlank={cloud.startBlank}
+          onNewDrawingIn={cloud.newDrawingIn}
+          onRename={cloud.rename}
+          onDuplicate={cloud.duplicate}
+          onFlushActiveIfPending={cloud.flushActiveIfPending}
+          onDelete={cloud.remove}
+          onMove={cloud.moveDrawings}
+          onLoadDrawings={cloud.loadDrawings}
+          onRefreshWorkspaces={cloud.refreshWorkspaces}
+          onRefreshUser={cloud.refreshCurrentUser}
+          onCreateWorkspace={cloud.addWorkspace}
+          onCreateDrawingRaw={createCloudDrawing}
+          onRenameWorkspace={cloud.editWorkspace}
+          onDeleteWorkspace={cloud.removeWorkspace}
+          onDetach={cloud.detach}
+          onRetry={cloud.retry}
+          onResolveConflict={cloud.resolveConflict}
+          onSignOut={cloud.signOut}
+        />
+      )}
+      {cloud.pendingFileDrop && (
+        <FileDropActionDialog
+          fileName={cloud.pendingFileDrop.fileName}
+          isLinked={cloud.pendingFileDrop.isLinked}
+          linkedName={cloud.pendingFileDrop.linkedName}
+          onReplace={() => void cloud.handleFileDropReplace()}
+          onAppend={() => void cloud.handleFileDropAppend()}
+          onCancel={cloud.handleFileDropCancel}
+        />
+      )}
+    </>
   );
 };

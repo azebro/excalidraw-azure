@@ -12,6 +12,11 @@ const WORKSPACES_REV_KEY = "excalidraw-azure-workspaces-rev";
 /** Max drawings per bulk-move request (backend MAX_BULK_MOVE). */
 const MOVE_BATCH = 50;
 
+/** Matches backend defaults for client-side import validation. */
+export const MAX_DRAWING_BYTES = 32 * 1024 * 1024;
+export const MAX_WORKSPACES = 50;
+export const MAX_DRAWING_NAME_LENGTH = 120;
+
 /** Easy Auth logout endpoint. */
 export const LOGOUT_URL = "/.auth/logout?post_logout_redirect_uri=/";
 
@@ -326,6 +331,15 @@ export const renameCloudDrawing = async (
     method: "PATCH",
     headers: { "Content-Type": "application/json", "If-Match": etag },
     body: JSON.stringify({ name }),
+  });
+  return res.json();
+};
+
+export const duplicateCloudDrawing = async (
+  id: string,
+): Promise<CloudDrawingInfo> => {
+  const res = await request(`/drawings/${encodeURIComponent(id)}/duplicate`, {
+    method: "POST",
   });
   return res.json();
 };

@@ -2,7 +2,7 @@ import { CaptureUpdateAction } from "@excalidraw/excalidraw";
 import { loadFromBlob } from "@excalidraw/excalidraw/data/blob";
 import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
 import { preventUnload } from "@excalidraw/common";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 
@@ -15,6 +15,7 @@ import {
   createWorkspace,
   deleteCloudDrawing,
   deleteWorkspace,
+  duplicateCloudDrawing,
   getCloudDrawing,
   getCurrentUser,
   hashScenePayload,
@@ -35,6 +36,7 @@ import {
   WORKSPACES_REVISION_STORAGE_KEY,
 } from "../../data/cloudDrawings";
 
+import { prepareAppendedScene } from "./appendScene";
 import {
   activeCloudDrawingAtom,
   AUTOSAVE_DEBOUNCE_MS,
@@ -77,7 +79,16 @@ export const useCloudAutosave = ({
   const [currentUser, setCurrentUser] = useAtom(currentUserAtom);
   const [signingOut, setSigningOut] = useAtom(signingOutAtom);
   const setSignOutAction = useSetAtom(signOutActionAtom);
+  const [pendingFileDrop, setPendingFileDrop] = useState<{
+    blob: Blob;
+    fileName: string;
+    isLinked: boolean;
+    linkedName: string | null;
+    resolve: (proceedWithReplace: boolean) => void;
+  } | null>(null);
 
+  const pendingFileDropRef = useRef(pendingFileDrop);
+  const fileDropBusyRef = useRef(false);
   const activeRef = useRef(active);
   const prevIdsRef = useRef<Set<string> | null>(null);
   // Set when another tab switched the linked drawing; this tab's canvas still
@@ -569,9 +580,10 @@ export const useCloudAutosave = ({
     setSaveState,
   ]);
 
-  // Before a scene file (Open, drag and drop) replaces the canvas: save
-  // pending edits, or let the user cancel the load. Upstream awaits this via
-  // the hook in loadSceneOrLibraryFromBlob (see app-integration.patch).
+  // Before a scene file (Open, drag and drop) replaces the canvas: on a
+  // non-empty canvas, prompt Append vs Replace; on an empty canvas, detach if
+  // linked. Upstream awaits this via the hook in loadSceneOrLibraryFromBlob
+  // (see app-integration.patch).
   useEffect(() => {
     const onFileLoaded = (event: Event) => {
       const { blob, waitUntil } = (
@@ -580,35 +592,162 @@ export const useCloudAutosave = ({
           waitUntil: (leave: Promise<boolean>) => void;
         }>
       ).detail;
-      const linked = activeRef.current;
-      if (!linked || ownBlobsRef.current.has(blob)) {
+      if (ownBlobsRef.current.has(blob)) {
         return;
       }
-      waitUntil(
-        (async () => {
-          try {
-            if (!(await confirmLeavingCanvas())) {
-              return false;
+      const linked = activeRef.current;
+      const { elements } = currentScene();
+      if (!hasVisibleElements(elements)) {
+        if (!linked) {
+          return;
+        }
+        waitUntil(
+          Promise.resolve().then(() => {
+            if (activeRef.current) {
+              detach(
+                `Opened a file, so the canvas is no longer saved to "${linked.name}". The saved copy is unchanged.`,
+              );
             }
-          } catch {
-            return false;
-          }
-          if (activeRef.current) {
-            detach(
-              `Opened a file, so the canvas is no longer saved to "${linked.name}". The saved copy is unchanged.`,
-            );
-          }
-          return true;
-        })(),
+            return true;
+          }),
+        );
+        return;
+      }
+      if (pendingFileDropRef.current || fileDropBusyRef.current) {
+        waitUntil(Promise.resolve(false));
+        return;
+      }
+      const fileName = blob instanceof File ? blob.name : "drawing.excalidraw";
+      waitUntil(
+        new Promise<boolean>((resolve) => {
+          const next = {
+            blob,
+            fileName,
+            isLinked: Boolean(linked),
+            linkedName: linked?.name ?? null,
+            resolve,
+          };
+          pendingFileDropRef.current = next;
+          setPendingFileDrop(next);
+        }),
       );
     };
     window.addEventListener("excalidraw-azure:scene-file-loaded", onFileLoaded);
-    return () =>
+    return () => {
       window.removeEventListener(
         "excalidraw-azure:scene-file-loaded",
         onFileLoaded,
       );
+      if (pendingFileDropRef.current) {
+        pendingFileDropRef.current.resolve(false);
+        pendingFileDropRef.current = null;
+      }
+    };
+  }, [currentScene, detach]);
+
+  const handleFileDropCancel = useCallback(() => {
+    const current = pendingFileDropRef.current;
+    pendingFileDropRef.current = null;
+    setPendingFileDrop(null);
+    current?.resolve(false);
+  }, []);
+
+  const handleFileDropReplace = useCallback(async () => {
+    const current = pendingFileDropRef.current;
+    pendingFileDropRef.current = null;
+    setPendingFileDrop(null);
+    if (!current) {
+      return;
+    }
+    const linked = activeRef.current;
+    if (!linked) {
+      // Unsaved-canvas warning is already shown in FileDropActionDialog.
+      current.resolve(true);
+      return;
+    }
+    fileDropBusyRef.current = true;
+    try {
+      if (!(await confirmLeavingCanvas())) {
+        current.resolve(false);
+        return;
+      }
+      if (activeRef.current) {
+        detach(
+          `Opened a file, so the canvas is no longer saved to "${linked.name}". The saved copy is unchanged.`,
+        );
+      }
+      current.resolve(true);
+    } catch {
+      current.resolve(false);
+    } finally {
+      fileDropBusyRef.current = false;
+    }
   }, [confirmLeavingCanvas, detach]);
+
+  const handleFileDropAppend = useCallback(async () => {
+    const current = pendingFileDropRef.current;
+    pendingFileDropRef.current = null;
+    setPendingFileDrop(null);
+    if (!current) {
+      return;
+    }
+    fileDropBusyRef.current = true;
+    try {
+      // Mark as own BEFORE loadFromBlob so the re-dispatched custom event
+      // does not abort or reopen the dialog.
+      ownBlobsRef.current.add(current.blob);
+      const data = await loadFromBlob(
+        current.blob,
+        excalidrawAPI.getAppState(),
+        null,
+      );
+      const prepared = prepareAppendedScene(
+        excalidrawAPI.getSceneElementsIncludingDeleted(),
+        excalidrawAPI.getFiles(),
+        data.elements,
+        data.files,
+      );
+      if (!prepared) {
+        excalidrawAPI.setToast({
+          message: "The file has no elements to append.",
+          duration: 4000,
+        });
+        return;
+      }
+      if (prepared.filesToAdd.length > 0) {
+        excalidrawAPI.addFiles(prepared.filesToAdd);
+      }
+      const selectedElementIds: Record<string, true> = {};
+      for (const id of prepared.appendedIds) {
+        selectedElementIds[id] = true;
+      }
+      excalidrawAPI.updateScene({
+        elements: prepared.elements,
+        appState: { selectedElementIds },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      excalidrawAPI.scrollToContent(prepared.appendedElements, {
+        fitToContent: false,
+      });
+      excalidrawAPI.setToast({
+        message: `Appended ${prepared.appendedElements.length} ${
+          prepared.appendedElements.length === 1 ? "element" : "elements"
+        } from "${current.fileName}".`,
+        duration: 4000,
+      });
+    } catch (error) {
+      excalidrawAPI.setToast({
+        message: `Could not append "${current.fileName}": ${errorMessage(
+          error,
+        )}`,
+        duration: 6000,
+        closable: true,
+      });
+    } finally {
+      fileDropBusyRef.current = false;
+      current.resolve(false);
+    }
+  }, [excalidrawAPI]);
 
   // Retry a failed save as soon as the browser is back online.
   useEffect(() => {
@@ -1048,6 +1187,44 @@ export const useCloudAutosave = ({
     }
   };
 
+  const flushActiveIfPending = useCallback(async (): Promise<boolean> => {
+    if (!activeRef.current) {
+      return true;
+    }
+    if (
+      !blockedRef.current &&
+      (timerRef.current !== null || savingRef.current !== null)
+    ) {
+      await saveNow();
+      for (let i = 0; i < 5 && savingRef.current; i++) {
+        await savingRef.current;
+      }
+    }
+    const linked = activeRef.current;
+    if (!linked) {
+      return true;
+    }
+    if (blockedRef.current) {
+      return false;
+    }
+    return currentScene().signature === linked.savedSignature;
+  }, [currentScene, saveNow]);
+
+  const duplicate = async (info: CloudDrawingInfo) => {
+    if (activeRef.current?.id === info.id) {
+      const synced = await flushActiveIfPending();
+      if (
+        !synced &&
+        !window.confirm(
+          `Your latest changes to "${info.name}" could not be saved yet. Duplicate the last saved server version instead?`,
+        )
+      ) {
+        return info;
+      }
+    }
+    return duplicateCloudDrawing(info.id);
+  };
+
   const remove = async (info: CloudDrawingInfo) => {
     await deleteCloudDrawing(info.id);
     if (activeRef.current?.id === info.id) {
@@ -1143,6 +1320,12 @@ export const useCloudAutosave = ({
     startBlank,
     newDrawingIn,
     rename,
+    duplicate,
+    flushActiveIfPending,
+    pendingFileDrop,
+    handleFileDropReplace,
+    handleFileDropAppend,
+    handleFileDropCancel,
     remove,
     moveDrawings,
     loadDrawings,

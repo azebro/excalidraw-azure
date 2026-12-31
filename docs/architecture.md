@@ -82,8 +82,10 @@ they depend on changes:
   with `git apply`) mounts them in `App.tsx` and `AppMainMenu.tsx`.
   `components/CloudDrawings.tsx` is a thin public barrel/orchestrator over
   focused modules in `components/cloud-drawings/` (atoms, icons, helpers,
-  `useCloudAutosave`, `CloudDrawingsTrigger`, `ActiveDrawingBanner`,
-  `WorkspacesManager`, and `CloudDrawingsDialog`), keeping
+  `appendScene`, `useCloudAutosave`, `CloudDrawingsTrigger`,
+  `ActiveDrawingBanner`, `DrawingRow`, `BackupImportPreview`,
+  `FileDropActionDialog`, `WorkspacesManager`, and `CloudDrawingsDialog`),
+  plus zero-dependency ZIP export/import in `data/zipBackup.ts`, keeping
   `app-integration.patch` minimal. See
   [My drawings](#my-drawings-per-user-cloud-library).
 
@@ -183,8 +185,30 @@ top right, or from **Menu → My drawings**.
   for links). An empty canvas is never saved.
 - Network and server errors retry every 15 s; only an expired sign-in
   stops autosave.
-- **Rename / Delete** from the list. Deleted and overwritten versions stay
-  recoverable for 30 days (blob soft delete and versioning).
+- **Rename / Duplicate / Delete** from the list. Renaming is inline (blur
+  or `Enter` saves, `Esc` cancels without closing the dialog). **Duplicate**
+  copies the drawing server-side (`POST /api/v2/me/drawings/<id>/duplicate`)
+  into the same workspace as `<name> (copy)` without disturbing the open
+  canvas. Deleted and overwritten versions stay recoverable for 30 days
+  (blob soft delete and versioning).
+- **Search, sort & storage summary:** filter drawings and workspaces
+  client-side (auto-expanding matching groups and pruning hidden bulk
+  selections), sort by **Last modified** or **Name (A–Z)**, and view total
+  drawing count and library byte size directly in the dialog.
+- **ZIP backup export & round-trip import:** **Export all (.zip)** builds
+  a zero-dependency Store PKZIP archive in the browser (concurrency 3) with
+  a `manifest.json` and folders per workspace (`Personal/` and sanitized
+  workspace names). **Import (.zip / .excalidraw)** supports Store and
+  Deflate-raw archives with streaming ZIP-bomb caps (128 MiB archive, 500
+  entries, 32 MiB per entry, 256 MiB total), CRC-32 checks, path-traversal
+  and UTF-8 validation, a pre-import preview (workspaces to create, name
+  collisions imported as copies, skipped entries, and warnings for deleting
+  or capped workspaces), and partial-failure resilience.
+- **Drop / Open Append vs Replace:** dropping or opening a `.excalidraw`
+  file onto a non-empty canvas prompts **Append to canvas** (remapping all
+  element IDs, group IDs, bindings, colliding file IDs, and fractional
+  indices beside existing elements while preserving the active link) or
+  **Replace canvas** (saving pending edits first when linked).
 
 **Workspaces.** Drawings can be grouped into personal, flat workspaces
 (at most 50 per user). The list shows one collapsible group per workspace:
@@ -234,6 +258,7 @@ backend logs a warning); **never set it in Azure**.
 | `POST /me/drawings?name=[&workspaceId=]` | Create from a scene JSON body → `201` + `ETag`; unknown workspace → `404` |
 | `GET /me/drawings/<id>` | Scene JSON + `ETag`, `X-Drawing-Name` |
 | `PUT /me/drawings/<id>[?name=]` | Save; `If-Match` → `412` on conflict, `404` if deleted |
+| `POST /me/drawings/<id>/duplicate` | Server-side copy into the same workspace as `<name> (copy)` → `201` + `ETag`; `409` if workspace is being deleted |
 | `PATCH /me/drawings/<id>` | Rename (`{"name": "…"}`); optional `If-Match`. A `workspaceId` field → `400` |
 | `DELETE /me/drawings/<id>` | Delete → `204` |
 | `PUT /me/drawings/<id>/workspace` | Move one drawing (`{"workspaceId": "…" \| null}`); ETag unchanged |
@@ -356,6 +381,6 @@ restores saved state for reruns; fresh deployments (including
 
 ## Future work
 
-- My drawings: folders/search, thumbnails, and an option to encrypt
+- My drawings: thumbnails, version history, and an option to encrypt
   drawings with a user-held key.
 - Automated Azure deployment from GitHub Actions via OIDC (optional).
