@@ -158,17 +158,18 @@ build logs are saved to `scripts/logs/`.
 | Rotate Entra secret (yearly; expiry in `entra-app.local.json`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
 | Update Excalidraw | Bump `EXCALIDRAW_REF` in `web/Dockerfile`, run the local E2E, redeploy |
 | Logs | `az containerapp logs show -g rg-excalidraw -n <app> --container backend --follow`, or Log Analytics `ContainerAppConsoleLogs_CL` |
-| Restore a drawing | Blob versioning and soft delete keep 30 days of history (portal → container → blob → Versions) |
+| Restore a drawing | **My drawings → History** (previous versions with read-only preview) or **My drawings → Recently deleted** (deleted drawings). Backed by Azure Blob versioning and soft delete (at least 30 days). |
 | TLS certificate | Free ACA-managed DigiCert cert, auto-renewed. Keep the `draw` CNAME in place, and if you ever add CAA records, allow `digicert.com`. Check with `az containerapp hostname list -g rg-excalidraw -n <app> -o table` (expect `SniEnabled`) |
 | Tear down | Remove the `protect-drawings` lock on the storage account, then `az group delete -n rg-excalidraw` |
 
 ## Local development & tests
 
 ```powershell
-cd backend; npm install; npm test                  # 35 unit tests (in-memory store)
+cd backend; npm install; npm test                  # 43 unit tests (in-memory store)
 
-# Integration against Azurite (Blob emulator, pinned in backend/devDependencies):
-./node_modules/.bin/azurite-blob --location ../.azurite   # separate terminal
+# Integration against Azurite (Blob emulator, pinned in backend/devDependencies;
+# enable Blob versioning to match Azure storage.bicep):
+./node_modules/.bin/azurite-blob --location ../.azurite --accountConfigAsJson '{"isBlobVersioningEnabled":true}'   # separate terminal
 $env:AZURE_STORAGE_CONNECTION_STRING = "<Azurite dev connection string>"
 node test/azurite.integration.mjs
 ```
@@ -185,7 +186,9 @@ conflict, reload, rename, delete, workspaces create/move/drag/bulk/group/
 rename/delete, signed-in user badge and `/api/v2/me` fallbacks, mobile
 menu status indicator, `keepalive` flush and reload ETag reconciliation,
 safe sign-out flows, search/sort/summary/inline rename, duplicate, ZIP
-backup export/import round-trip, and drag-and-drop append vs replace):
+backup export/import round-trip, drag-and-drop append vs replace, version
+history burst grouping/read-only preview/open-as-copy/restore/`If-Match`,
+recently deleted restore, and 375×812 mobile layout):
 
 1. Build the frontend the same way `web/Dockerfile` does, outside the repo
    (or `docker build --target build web` and copy out

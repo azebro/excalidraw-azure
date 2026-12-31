@@ -84,9 +84,10 @@ they depend on changes:
   focused modules in `components/cloud-drawings/` (atoms, icons, helpers,
   `appendScene`, `useCloudAutosave`, `CloudDrawingsTrigger`,
   `ActiveDrawingBanner`, `DrawingRow`, `BackupImportPreview`,
-  `FileDropActionDialog`, `WorkspacesManager`, and `CloudDrawingsDialog`),
-  plus zero-dependency ZIP export/import in `data/zipBackup.ts`, keeping
-  `app-integration.patch` minimal. See
+  `FileDropActionDialog`, `versionHistoryHelpers`, `VersionPreviewCanvas`,
+  `VersionHistoryView`, `TrashView`, `WorkspacesManager`, and
+  `CloudDrawingsDialog`), plus zero-dependency ZIP export/import in
+  `data/zipBackup.ts`, keeping `app-integration.patch` minimal. See
   [My drawings](#my-drawings-per-user-cloud-library).
 
 ### Why one backend process for collab + storage
@@ -185,12 +186,23 @@ top right, or from **Menu → My drawings**.
   for links). An empty canvas is never saved.
 - Network and server errors retry every 15 s; only an expired sign-in
   stops autosave.
-- **Rename / Duplicate / Delete** from the list. Renaming is inline (blur
-  or `Enter` saves, `Esc` cancels without closing the dialog). **Duplicate**
-  copies the drawing server-side (`POST /api/v2/me/drawings/<id>/duplicate`)
-  into the same workspace as `<name> (copy)` without disturbing the open
-  canvas. Deleted and overwritten versions stay recoverable for 30 days
-  (blob soft delete and versioning).
+- **Rename / Duplicate / History / Delete** from the list. Renaming is
+  inline (blur or `Enter` saves, `Esc` cancels without closing the
+  dialog). **Duplicate** copies the drawing server-side
+  (`POST /api/v2/me/drawings/<id>/duplicate`) into the same workspace as
+  `<name> (copy)` without disturbing the open canvas. **History** opens
+  an in-dialog split view backed by Azure Blob Versioning (up to the 50
+  newest versions) with autosave-burst grouping (5-minute window, split
+  by calendar day), a strictly read-only `exportToCanvas` snapshot
+  preview, **Open as new copy**, **Restore this version** (creates a new
+  current version preserving history and the current name, respects
+  `If-Match`, flushes pending edits, and reloads the active canvas), and
+  a retention-window footer. **Recently deleted** (Trash) lazily lists
+  recoverable deleted drawings under `users/<oid>/drawings/` and restores
+  them into **Personal** (clearing stale/deleting workspace assignments
+  so a workspace delete retry cannot re-delete them). Both previous
+  versions and deleted drawings are kept for at least 30 days in Azure
+  Blob Storage (versioning + soft delete).
 - **Search, sort & storage summary:** filter drawings and workspaces
   client-side (auto-expanding matching groups and pruning hidden bulk
   selections), sort by **Last modified** or **Name (A–Z)**, and view total
@@ -259,6 +271,11 @@ backend logs a warning); **never set it in Azure**.
 | `GET /me/drawings/<id>` | Scene JSON + `ETag`, `X-Drawing-Name` |
 | `PUT /me/drawings/<id>[?name=]` | Save; `If-Match` → `412` on conflict, `404` if deleted |
 | `POST /me/drawings/<id>/duplicate` | Server-side copy into the same workspace as `<name> (copy)` → `201` + `ETag`; `409` if workspace is being deleted |
+| `GET /me/drawings/<id>/versions` | Latest ≤50 non-deleted versions (`versionId`, `isCurrentVersion`, `updatedAt`, `size`, `name`), newest first |
+| `GET /me/drawings/<id>/versions/<versionId>` | Read specific snapshot JSON (`X-Drawing-Name`, `X-Drawing-Version-Id`, `ETag`); strict RFC3339 calendar validation → `400`; missing → `404` |
+| `POST /me/drawings/<id>/versions/<versionId>/restore` | Promote snapshot to a new current version (keeps current name & history); respects `If-Match` → `412`; enforces `UploadBudget` (`503`) and size limit (`413`) |
+| `GET /me/trash` | List recoverable deleted drawings (`id`, `name`, `updatedAt`, `deletedAt` nullable, `size`), newest first |
+| `POST /me/trash/<id>/restore` | Restore deleted drawing (`200` + `ETag`, `409` if already active, `404` if missing); clears stale/deleting workspace assignments to Personal |
 | `PATCH /me/drawings/<id>` | Rename (`{"name": "…"}`); optional `If-Match`. A `workspaceId` field → `400` |
 | `DELETE /me/drawings/<id>` | Delete → `204` |
 | `PUT /me/drawings/<id>/workspace` | Move one drawing (`{"workspaceId": "…" \| null}`); ETag unchanged |
@@ -381,6 +398,6 @@ restores saved state for reruns; fresh deployments (including
 
 ## Future work
 
-- My drawings: thumbnails, version history, and an option to encrypt
-  drawings with a user-held key.
+- My drawings: thumbnails, and an option to encrypt drawings with a
+  user-held key.
 - Automated Azure deployment from GitHub Actions via OIDC (optional).

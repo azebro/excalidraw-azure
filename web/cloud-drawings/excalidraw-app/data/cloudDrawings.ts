@@ -54,6 +54,23 @@ export type CloudDrawingInfo = {
   workspaceId?: string | null;
 };
 
+export type DrawingVersionInfo = {
+  versionId: string;
+  isCurrentVersion: boolean;
+  updatedAt: string;
+  size: number;
+  name: string;
+};
+
+export type TrashedDrawingInfo = {
+  id: string;
+  name: string;
+  updatedAt: string;
+  /** null when demoted by versioned delete before Azure sets deletedOn. */
+  deletedAt: string | null;
+  size: number;
+};
+
 export type Workspace = {
   id: string;
   name: string;
@@ -97,6 +114,10 @@ export class CloudDrawingsError extends Error {
   }
 }
 
+const isAbortError = (err: unknown, signal?: AbortSignal | null) =>
+  Boolean(signal?.aborted) ||
+  (err instanceof Error && err.name === "AbortError");
+
 const request = async (
   path: string,
   init: RequestInit = {},
@@ -109,7 +130,10 @@ const request = async (
       redirect: "manual",
       ...init,
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, init.signal)) {
+      throw err;
+    }
     throw navigator.onLine
       ? new CloudDrawingsError("Could not reach the server.", 0)
       : new CloudDrawingsError("You are offline.", -1);
@@ -346,6 +370,84 @@ export const duplicateCloudDrawing = async (
 
 export const deleteCloudDrawing = async (id: string): Promise<void> => {
   await request(`/drawings/${encodeURIComponent(id)}`, { method: "DELETE" });
+};
+
+export const listDrawingVersions = async (
+  id: string,
+  signal?: AbortSignal,
+): Promise<DrawingVersionInfo[]> => {
+  const res = await request(`/drawings/${encodeURIComponent(id)}/versions`, {
+    signal,
+  });
+  return (await res.json()).versions;
+};
+
+export const getDrawingVersion = async (
+  id: string,
+  versionId: string,
+  signal?: AbortSignal,
+): Promise<{ text: string; name: string; updatedAt: string; etag: string }> => {
+  const res = await request(
+    `/drawings/${encodeURIComponent(id)}/versions/${encodeURIComponent(
+      versionId,
+    )}`,
+    { signal },
+  );
+  const header = res.headers.get("X-Drawing-Name");
+  let name = "Untitled drawing";
+  try {
+    name = header ? decodeURIComponent(header) : name;
+  } catch {}
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    if (isAbortError(err, signal)) {
+      throw err;
+    }
+    throw navigator.onLine
+      ? new CloudDrawingsError("Could not read version content.", 0)
+      : new CloudDrawingsError("You are offline.", -1);
+  }
+  return {
+    text,
+    name,
+    updatedAt: res.headers.get("X-Drawing-Updated-At") || "",
+    etag: res.headers.get("ETag") || "",
+  };
+};
+
+export const restoreDrawingVersion = async (
+  id: string,
+  versionId: string,
+  etag?: string,
+): Promise<CloudDrawingInfo> => {
+  const res = await request(
+    `/drawings/${encodeURIComponent(id)}/versions/${encodeURIComponent(
+      versionId,
+    )}/restore`,
+    {
+      method: "POST",
+      headers: etag ? { "If-Match": etag } : undefined,
+    },
+  );
+  return res.json();
+};
+
+export const listTrashedDrawings = async (
+  signal?: AbortSignal,
+): Promise<TrashedDrawingInfo[]> => {
+  const res = await request("/trash", { signal });
+  return (await res.json()).drawings;
+};
+
+export const restoreTrashedDrawing = async (
+  id: string,
+): Promise<CloudDrawingInfo> => {
+  const res = await request(`/trash/${encodeURIComponent(id)}/restore`, {
+    method: "POST",
+  });
+  return res.json();
 };
 
 /** A move leaves the drawing's content, name and ETag unchanged. */

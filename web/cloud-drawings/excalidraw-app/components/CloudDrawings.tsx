@@ -48,6 +48,7 @@ export const CloudDrawings = ({
           workspaces={cloud.workspaces}
           currentUser={cloud.currentUser}
           signingOut={cloud.signingOut}
+          darkMode={excalidrawAPI.getAppState().theme === "dark"}
           defaultName={excalidrawAPI.getName() || DEFAULT_NAME}
           onOpen={cloud.openDrawing}
           onSaveAsNew={cloud.saveAsNew}
@@ -55,6 +56,8 @@ export const CloudDrawings = ({
           onNewDrawingIn={cloud.newDrawingIn}
           onRename={cloud.rename}
           onDuplicate={cloud.duplicate}
+          onRestoreVersion={cloud.restoreVersion}
+          onOpenVersionAsCopy={cloud.openVersionAsCopy}
           onFlushActiveIfPending={cloud.flushActiveIfPending}
           onDelete={cloud.remove}
           onMove={cloud.moveDrawings}

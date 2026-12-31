@@ -30,6 +30,7 @@ import {
   prepareKeepalivePayload,
   renameCloudDrawing,
   renameWorkspace,
+  restoreDrawingVersion,
   saveActiveCloudDrawing,
   savePendingKeepalive,
   updateCloudDrawing,
@@ -1232,6 +1233,186 @@ export const useCloudAutosave = ({
     }
   };
 
+  const restoreVersion = async (
+    drawing: CloudDrawingInfo,
+    versionId: string,
+  ): Promise<CloudDrawingInfo | null> => {
+    const linked = activeRef.current;
+    if (linked?.id !== drawing.id) {
+      return restoreDrawingVersion(drawing.id, versionId, drawing.etag);
+    }
+    if (isCollaborating) {
+      throw new Error(
+        "Stop the live collaboration session before restoring a version.",
+      );
+    }
+    const synced = await flushActiveIfPending();
+    if (
+      !synced &&
+      !window.confirm(
+        `Your latest changes to "${drawing.name}" could not be saved yet. Restoring this version will replace the current canvas. Continue?`,
+      )
+    ) {
+      return null;
+    }
+    while (savingRef.current) {
+      await savingRef.current;
+    }
+    clearTimer();
+    const current = activeRef.current;
+    // When synced, use the post-flush ETag so restore never 412s against its
+    // own flush. When recovering from conflict (blockedRef === true), use the
+    // freshly fetched drawing ETag instead of the stale local ETag.
+    const ifMatch =
+      synced && !blockedRef.current && current?.id === drawing.id
+        ? current.etag
+        : drawing.etag;
+    let updated: CloudDrawingInfo | null = null;
+    let restoredOnServer = false;
+    const hold = (async () => {
+      updated = await restoreDrawingVersion(drawing.id, versionId, ifMatch);
+      restoredOnServer = true;
+      resaveRef.current = false;
+      resaveKeepaliveRef.current = false;
+      clearPendingKeepaliveIf(drawing.id);
+      const fetched = await getCloudDrawing(drawing.id);
+      ownBlobsRef.current.add(fetched.blob);
+      const data = await loadFromBlob(
+        fetched.blob,
+        excalidrawAPI.getAppState(),
+        excalidrawAPI.getSceneElementsIncludingDeleted(),
+      );
+      suppressRef.current = true;
+      try {
+        excalidrawAPI.addFiles(Object.values(data.files));
+        excalidrawAPI.updateScene({
+          elements: data.elements,
+          appState: { ...data.appState, name: updated.name },
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+        });
+        excalidrawAPI.history.clear();
+        markBaseline({
+          id: updated.id,
+          name: updated.name,
+          etag: updated.etag,
+          workspaceId:
+            activeRef.current?.id === updated.id
+              ? activeRef.current.workspaceId
+              : drawing.workspaceId ?? null,
+        });
+      } finally {
+        suppressRef.current = false;
+      }
+      excalidrawAPI.scrollToContent(undefined, { fitToContent: true });
+      lastSavedRef.current = {
+        id: updated.id,
+        etag: updated.etag,
+        signature: activeRef.current?.savedSignature ?? null,
+      };
+      excalidrawAPI.setToast({
+        message: `Restored previous version of "${updated.name}".`,
+        duration: 5000,
+      });
+    })();
+    savingRef.current = hold;
+    try {
+      await hold;
+      return updated;
+    } catch (error) {
+      if (restoredOnServer && updated) {
+        const saved: CloudDrawingInfo = updated;
+        if (activeRef.current?.id === saved.id) {
+          blockedRef.current = true;
+          setSaveState({
+            kind: "conflict",
+            message:
+              "Version was restored on the server, but reloading the canvas failed. Reload the saved version to continue.",
+          });
+        }
+        excalidrawAPI.setToast({
+          message: `Restored "${
+            saved.name
+          }" on the server, but could not reload the canvas: ${errorMessage(
+            error,
+          )}. Re-open it from My drawings.`,
+          duration: 8000,
+          closable: true,
+        });
+        return saved;
+      }
+      throw error;
+    } finally {
+      if (savingRef.current === hold) {
+        savingRef.current = null;
+      }
+      if (!restoredOnServer && resaveRef.current) {
+        resaveRef.current = false;
+        const nextKeepalive = resaveKeepaliveRef.current;
+        resaveKeepaliveRef.current = false;
+        saveNow({ keepalive: nextKeepalive });
+      }
+    }
+  };
+
+  const openVersionAsCopy = async (
+    drawing: CloudDrawingInfo,
+    sceneText: string,
+    copyName: string,
+  ): Promise<boolean> => {
+    if (isCollaborating) {
+      throw new Error(
+        "Stop the live collaboration session before opening a copy.",
+      );
+    }
+    if (!(await confirmLeavingCanvas())) {
+      return false;
+    }
+    const targetWorkspaceId =
+      drawing.workspaceId &&
+      workspaces?.some((ws) => ws.id === drawing.workspaceId && !ws.deleteMode)
+        ? drawing.workspaceId
+        : null;
+    const blob = new Blob([sceneText], { type: "application/json" });
+    ownBlobsRef.current.add(blob);
+    // Validate and parse before creating the server copy so a malformed
+    // snapshot never leaves an orphaned drawing behind.
+    const data = await loadFromBlob(
+      blob,
+      excalidrawAPI.getAppState(),
+      excalidrawAPI.getSceneElementsIncludingDeleted(),
+    );
+    const created = await createCloudDrawing(
+      copyName,
+      sceneText,
+      targetWorkspaceId,
+    );
+    clearTimer();
+    suppressRef.current = true;
+    try {
+      excalidrawAPI.addFiles(Object.values(data.files));
+      excalidrawAPI.updateScene({
+        elements: data.elements,
+        appState: { ...data.appState, name: created.name },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      excalidrawAPI.history.clear();
+      markBaseline({
+        id: created.id,
+        name: created.name,
+        etag: created.etag,
+        workspaceId: created.workspaceId ?? null,
+      });
+    } finally {
+      suppressRef.current = false;
+    }
+    excalidrawAPI.scrollToContent(undefined, { fitToContent: true });
+    excalidrawAPI.setToast({
+      message: `Opened snapshot as "${created.name}".`,
+      duration: 5000,
+    });
+    return true;
+  };
+
   const resolveConflict = async (
     choice: "overwrite" | "reload" | "copy",
     copyName: string,
@@ -1321,6 +1502,8 @@ export const useCloudAutosave = ({
     newDrawingIn,
     rename,
     duplicate,
+    restoreVersion,
+    openVersionAsCopy,
     flushActiveIfPending,
     pendingFileDrop,
     handleFileDropReplace,

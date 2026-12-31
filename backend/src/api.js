@@ -1,6 +1,6 @@
 import { randomBytes, randomInt } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { PreconditionFailedError } from "./blobStore.js";
+import { AlreadyExistsError, PreconditionFailedError } from "./blobStore.js";
 import { createWorkspaceService, HttpError, isValidId, MAX_BULK_MOVE } from "./workspaces.js";
 
 // HTTP storage API compatible with the kitsteam/kiliandeca
@@ -15,6 +15,7 @@ import { createWorkspaceService, HttpError, isValidId, MAX_BULK_MOVE } from "./w
 // cannot set that header themselves).
 
 const ID = "([A-Za-z0-9_-]{1,128})";
+const VERSION_SEG = "([^/]{1,128})";
 const PREFIX = "(rooms|shareLinks)";
 const API = "/api/v2";
 
@@ -40,8 +41,13 @@ const routes = [
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: getDrawing },
   { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, kind: "drawing", handler: putDrawing },
   { method: "POST", re: new RegExp(`^${API}/me/drawings/${ID}/duplicate$`), auth: true, kind: "drawing", handler: duplicateDrawing },
+  { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}/versions/?$`), auth: true, handler: listDrawingVersions },
+  { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}/versions/${VERSION_SEG}$`), auth: true, handler: getDrawingVersion },
+  { method: "POST", re: new RegExp(`^${API}/me/drawings/${ID}/versions/${VERSION_SEG}/restore$`), auth: true, kind: "drawing", handler: restoreDrawingVersion },
   { method: "PATCH", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, kind: "meta", handler: renameDrawing },
   { method: "DELETE", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: deleteDrawing },
+  { method: "GET", re: new RegExp(`^${API}/me/trash/?$`), auth: true, handler: listTrash },
+  { method: "POST", re: new RegExp(`^${API}/me/trash/${ID}/restore$`), auth: true, kind: "drawing", handler: restoreTrashDrawing },
   { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}/workspace$`), auth: true, kind: "meta", handler: moveDrawing },
   { method: "POST", re: new RegExp(`^${API}/me/drawing-moves/?$`), auth: true, kind: "meta", handler: moveDrawings },
   // Personal workspaces grouping the drawings (see workspaces.js).
@@ -52,7 +58,9 @@ const routes = [
 ];
 
 const USER_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
+const VERSION_ID_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?Z$/;
 const MAX_NAME_LENGTH = 120;
+const MAX_VERSIONS = 50;
 const DEFAULT_NAME = "Untitled drawing";
 const META_LIMIT = 8 * 1024;
 
@@ -137,6 +145,8 @@ export function createApiHandler({ store, limits, budget, logger = console, devU
         json(res, 400, { error: err.message });
       } else if (err instanceof PreconditionFailedError) {
         json(res, 412, { error: "Drawing was changed elsewhere" });
+      } else if (err instanceof AlreadyExistsError) {
+        json(res, 409, { error: err.message });
       } else if (err instanceof ServerBusy) {
         res.setHeader("Retry-After", "2");
         json(res, 503, { error: "Server busy, retry shortly" });
@@ -218,6 +228,92 @@ async function touchFlatFile(ctx, id) {
 // --- per-user drawings ----------------------------------------------------------
 
 const drawingsPrefix = (user) => `users/${user.id}/drawings/`;
+
+const normalizeEtag = (etag) => String(etag ?? "").trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
+
+function parseVersionId(raw) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new BadRequest("Invalid version id");
+  }
+  const match = decoded.match(VERSION_ID_RE);
+  if (!match) throw new BadRequest("Invalid version id");
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    throw new BadRequest("Invalid version id");
+  }
+  return decoded;
+}
+
+async function readBlobBuffer(ctx, blob) {
+  const { limit, budget } = ctx;
+  let consumed = false;
+  const noopError = () => {};
+  blob.stream.on("error", noopError);
+  try {
+    if (!Number.isSafeInteger(blob.length) || blob.length < 0 || blob.length > limit) {
+      throw new PayloadTooLarge();
+    }
+    if (!budget.tryAcquire(blob.length)) {
+      throw new ServerBusy();
+    }
+    ctx.heldBytes += blob.length;
+    const cap = blob.length;
+    consumed = true;
+    blob.stream.removeListener("error", noopError);
+    return await new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        blob.stream.destroy();
+        reject(err);
+      };
+      blob.stream.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > cap) {
+          fail(new PayloadTooLarge());
+          return;
+        }
+        chunks.push(chunk);
+      });
+      blob.stream.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks, size));
+      });
+      blob.stream.on("error", fail);
+      blob.stream.on("close", () => {
+        if (!settled) fail(new Error("Blob stream closed prematurely"));
+      });
+    });
+  } finally {
+    if (consumed) {
+      blob.stream.removeListener("error", noopError);
+    } else {
+      // Keep noopError attached so an async 'error' emitted during destroy()
+      // cannot crash the process.
+      blob.stream.destroy();
+    }
+  }
+}
 
 function truncateUtf16Safe(str, maxLen) {
   if (str.length <= maxLen) return str;
@@ -405,7 +501,7 @@ async function putDrawing(ctx, id) {
 }
 
 async function duplicateDrawing(ctx, id) {
-  const { req, res, store, workspaces, logger, limit, budget, user } = ctx;
+  const { req, res, store, workspaces, logger, user } = ctx;
   req.resume();
   // Fail fast on a deleting workspace with a single index read before opening
   // the source blob stream.
@@ -413,58 +509,7 @@ async function duplicateDrawing(ctx, id) {
   const blob = await store.openRead(`${drawingsPrefix(user)}${id}`);
   if (!blob) return notFound(res);
 
-  let consumed = false;
-  const noopError = () => {};
-  blob.stream.on("error", noopError);
-  let body;
-  try {
-    if (!Number.isSafeInteger(blob.length) || blob.length < 0 || blob.length > limit) {
-      throw new PayloadTooLarge();
-    }
-    if (!budget.tryAcquire(blob.length)) {
-      throw new ServerBusy();
-    }
-    ctx.heldBytes += blob.length;
-    const cap = blob.length;
-    consumed = true;
-    blob.stream.removeListener("error", noopError);
-    body = await new Promise((resolve, reject) => {
-      const chunks = [];
-      let size = 0;
-      let settled = false;
-      const fail = (err) => {
-        if (settled) return;
-        settled = true;
-        blob.stream.destroy();
-        reject(err);
-      };
-      blob.stream.on("data", (chunk) => {
-        size += chunk.length;
-        if (size > cap) {
-          fail(new PayloadTooLarge());
-          return;
-        }
-        chunks.push(chunk);
-      });
-      blob.stream.on("end", () => {
-        if (settled) return;
-        settled = true;
-        resolve(Buffer.concat(chunks, size));
-      });
-      blob.stream.on("error", fail);
-      blob.stream.on("close", () => {
-        if (!settled) fail(new Error("Blob stream closed prematurely"));
-      });
-    });
-  } finally {
-    if (consumed) {
-      blob.stream.removeListener("error", noopError);
-    } else {
-      // Keep noopError attached so an async 'error' emitted during destroy()
-      // cannot crash the process.
-      blob.stream.destroy();
-    }
-  }
+  const body = await readBlobBuffer(ctx, blob);
 
   const name = copyDrawingName(decodeName(blob.metadata));
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -495,6 +540,115 @@ async function duplicateDrawing(ctx, id) {
     }
   }
   throw new Error("Could not allocate a unique drawing id");
+}
+
+async function listDrawingVersions({ res, store, user }, id) {
+  const blobName = `${drawingsPrefix(user)}${id}`;
+  const { exists, versions } = await store.listVersions(blobName, { limit: MAX_VERSIONS });
+  if (!exists) return notFound(res);
+  json(res, 200, {
+    versions: versions.map((v) => ({
+      versionId: v.versionId,
+      isCurrentVersion: v.isCurrentVersion,
+      updatedAt: v.updatedAt,
+      size: v.size,
+      name: decodeName(v.metadata),
+    })),
+  });
+}
+
+async function getDrawingVersion({ res, store, user }, id, rawVersionId) {
+  const versionId = parseVersionId(rawVersionId);
+  const blobName = `${drawingsPrefix(user)}${id}`;
+  if (!(await store.exists(blobName))) return notFound(res);
+  const blob = await store.openReadVersion(blobName, versionId);
+  if (!blob) return json(res, 404, { error: "Version not found" });
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": blob.length,
+    "Cache-Control": "no-store",
+    ETag: blob.etag,
+    "X-Drawing-Name": encodeURIComponent(decodeName(blob.metadata)),
+    "X-Drawing-Updated-At": new Date(blob.lastModified ?? Date.now()).toISOString(),
+    "X-Drawing-Version-Id": versionId,
+  });
+  await pipeline(blob.stream, res);
+}
+
+async function restoreDrawingVersion(ctx, id, rawVersionId) {
+  const { req, res, store, user } = ctx;
+  req.resume();
+  const versionId = parseVersionId(rawVersionId);
+  const blobName = `${drawingsPrefix(user)}${id}`;
+  const current = await store.getProperties(blobName);
+  if (!current) return notFound(res);
+  const ifMatchHeader = req.headers["if-match"];
+  if (
+    typeof ifMatchHeader === "string" &&
+    ifMatchHeader.trim() !== "*" &&
+    normalizeEtag(ifMatchHeader) !== normalizeEtag(current.etag)
+  ) {
+    throw new PreconditionFailedError();
+  }
+  const blob = await store.openReadVersion(blobName, versionId);
+  if (!blob) return json(res, 404, { error: "Version not found" });
+  const body = await readBlobBuffer(ctx, blob);
+  // Keep the drawing's current name even when restoring an older snapshot.
+  const name = decodeName(current.metadata);
+  // Forward a canonical strong quoted ETag (or "*") to Azure Blob Storage so
+  // weak/unquoted headers that matched normalizeEtag() above do not fail 412.
+  const canonicalIfMatch =
+    typeof ifMatchHeader === "string" && ifMatchHeader.trim() === "*" ? "*" : current.etag;
+  const etag = await store.put(blobName, body, {
+    ifMatch: canonicalIfMatch,
+    contentType: "application/json",
+    metadata: nameMetadata(name),
+  });
+  res.setHeader("ETag", etag);
+  json(
+    res,
+    200,
+    drawingInfo(id, { etag, size: body.length, metadata: nameMetadata(name), lastModified: new Date() }),
+  );
+}
+
+async function listTrash({ res, store, user }) {
+  const prefix = drawingsPrefix(user);
+  const deleted = await store.listDeleted(prefix);
+  const drawings = deleted
+    .map((b) => ({
+      id: b.name.slice(prefix.length),
+      name: decodeName(b.metadata),
+      updatedAt: new Date(b.lastModified ?? Date.now()).toISOString(),
+      deletedAt: b.deletedAt ? new Date(b.deletedAt).toISOString() : null,
+      size: b.size,
+    }))
+    .sort((a, b) => {
+      const ta = new Date(a.deletedAt ?? a.updatedAt).getTime();
+      const tb = new Date(b.deletedAt ?? b.updatedAt).getTime();
+      if (tb !== ta) return tb - ta;
+      return a.id.localeCompare(b.id);
+    });
+  json(res, 200, { drawings });
+}
+
+async function restoreTrashDrawing(ctx, id) {
+  const { req, res, store, workspaces, limit, user } = ctx;
+  req.resume();
+  const blobName = `${drawingsPrefix(user)}${id}`;
+  const { restored, workspaceId } = await workspaces.restoreDrawing(user.id, id, () =>
+    store.undelete(blobName, {
+      assertAllowed: (contentLength) => {
+        if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > limit) {
+          throw new PayloadTooLarge();
+        }
+      },
+      readBuffer: (blob) => readBlobBuffer(ctx, blob),
+    }),
+  );
+  if (!restored) return json(res, 404, { error: "Deleted drawing not found" });
+  res.setHeader("ETag", restored.etag);
+  json(res, 200, drawingInfo(id, restored, { workspaceId }));
 }
 
 async function renameDrawing(ctx, id) {

@@ -23,6 +23,11 @@ import { DefaultAzureCredential, ManagedIdentityCredential } from "@azure/identi
 //   setMetadata(name, metadata, {ifMatch}) -> etag | null (missing)
 //   delete(name) -> boolean (false = did not exist)
 //   list(prefix) -> [{ name, size, etag, metadata, lastModified }]
+//   listVersions(name, {limit}) -> { exists, versions: [{ versionId, isCurrentVersion, updatedAt, size, metadata }] }
+//   openReadVersion(name, versionId) -> { length, stream, etag, metadata, lastModified, versionId } | null
+//   listDeleted(prefix) -> [{ name, versionId, deleted, size, metadata, lastModified, deletedAt }]
+//   undelete(name, {readBuffer}) -> { etag, size, metadata, lastModified } | null
+//                                   (throws AlreadyExistsError if active)
 
 export class PreconditionFailedError extends Error {
   constructor() {
@@ -31,23 +36,88 @@ export class PreconditionFailedError extends Error {
   }
 }
 
-export function createAzureBlobStore({ accountUrl, connectionString, containerName, clientId }) {
-  let service;
-  if (connectionString) {
-    service = BlobServiceClient.fromConnectionString(connectionString);
-  } else {
-    if (!accountUrl) throw new Error("AZURE_STORAGE_ACCOUNT_URL or AZURE_STORAGE_CONNECTION_STRING is required");
-    // In ACA a user-assigned identity is used (AZURE_CLIENT_ID); locally fall
-    // back to the developer's az login etc.
-    const credential = clientId
-      ? new ManagedIdentityCredential({ clientId })
-      : new DefaultAzureCredential();
-    service = new BlobServiceClient(accountUrl, credential);
+export class AlreadyExistsError extends Error {
+  constructor(message = "Drawing already exists") {
+    super(message);
+    this.name = "AlreadyExistsError";
   }
-  const container = service.getContainerClient(containerName);
+}
 
+/**
+ * Normalizes fractional seconds in an ISO-8601 UTC versionId to 7 zero-padded
+ * digits so timestamps with varying fractional lengths compare accurately.
+ */
+export function normalizeVersionIdKey(versionId) {
+  const s = String(versionId ?? "");
+  const m = s.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,7}))?Z$/);
+  if (!m) return s;
+  return `${m[1]}.${(m[2] ?? "").padEnd(7, "0")}Z`;
+}
+
+export function compareVersionIdsDesc(a, b) {
+  const ka = normalizeVersionIdKey(a);
+  const kb = normalizeVersionIdKey(b);
+  if (ka === kb) return 0;
+  return kb > ka ? 1 : -1;
+}
+
+const isActiveEntry = (b) => !b.deleted && (b.isCurrentVersion === true || !b.versionId);
+
+function compareVersionsOrderDesc(a, b) {
+  const byId = compareVersionIdsDesc(a.versionId, b.versionId);
+  if (byId !== 0) return byId;
+  if (a.isCurrentVersion !== b.isCurrentVersion) {
+    return a.isCurrentVersion ? -1 : 1;
+  }
+  return 0;
+}
+
+function isBetterDeletedCandidate(candidate, existing) {
+  if (!existing) return true;
+  // Prefer non-deleted versioned entries over soft-deleted ones so restoring
+  // skips an unnecessary undelete() call (and works identically on Azurite).
+  // Under the lifecycle policy, older versions age into soft-delete first, so
+  // non-deleted entries are newer under normal retention schedules.
+  if (Boolean(candidate.deleted) !== Boolean(existing.deleted)) {
+    return !candidate.deleted;
+  }
+  const candVid = typeof candidate.versionId === "string" ? candidate.versionId : "";
+  const existVid = typeof existing.versionId === "string" ? existing.versionId : "";
+  if (candVid && existVid) {
+    const byId = compareVersionIdsDesc(existVid, candVid);
+    if (byId !== 0) return byId > 0;
+  } else if (candVid !== existVid) {
+    return Boolean(candVid);
+  }
+  const candTime = new Date(candidate.properties?.lastModified ?? 0).getTime();
+  const existTime = new Date(existing.properties?.lastModified ?? 0).getTime();
+  return candTime > existTime;
+}
+
+function toDeletedEntry(entry) {
   return {
-    kind: connectionString ? "azure-connection-string" : "azure-identity",
+    name: entry.name,
+    versionId: entry.versionId ?? null,
+    deleted: Boolean(entry.deleted),
+    size: entry.properties?.contentLength ?? 0,
+    metadata: entry.metadata ?? {},
+    lastModified: entry.properties?.lastModified ?? new Date(0),
+    deletedAt: entry.properties?.deletedOn ?? null,
+  };
+}
+
+function sortDeletedDesc(entries) {
+  return entries.sort((a, b) => {
+    const ta = new Date(a.deletedAt ?? a.lastModified ?? 0).getTime();
+    const tb = new Date(b.deletedAt ?? b.lastModified ?? 0).getTime();
+    if (tb !== ta) return tb - ta;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+export function createBlobStoreFromContainer(container, kind = "azure-custom") {
+  const store = {
+    kind,
 
     async init({ createContainer = false } = {}) {
       if (createContainer) {
@@ -137,25 +207,202 @@ export function createAzureBlobStore({ accountUrl, connectionString, containerNa
       }
       return out;
     },
+
+    async listVersions(name, { limit = 50 } = {}) {
+      const cap = Math.max(1, Math.min(Number(limit) || 50, 50));
+      let exists = false;
+      const versions = [];
+      for await (const b of container.listBlobsFlat({
+        prefix: name,
+        includeVersions: true,
+        includeMetadata: true,
+      })) {
+        if (b.name !== name) continue;
+        if (isActiveEntry(b)) exists = true;
+        if (b.deleted || typeof b.versionId !== "string" || !b.versionId) continue;
+        const entry = {
+          versionId: b.versionId,
+          isCurrentVersion: Boolean(b.isCurrentVersion),
+          updatedAt: new Date(b.properties?.lastModified ?? Date.now()).toISOString(),
+          size: b.properties?.contentLength ?? 0,
+          metadata: b.metadata ?? {},
+        };
+        if (versions.length < cap || compareVersionsOrderDesc(entry, versions[versions.length - 1]) < 0) {
+          versions.push(entry);
+          versions.sort(compareVersionsOrderDesc);
+          if (versions.length > cap) versions.length = cap;
+        }
+      }
+      return { exists, versions };
+    },
+
+    async openReadVersion(name, versionId) {
+      try {
+        const res = await container.getBlockBlobClient(name).withVersion(versionId).download();
+        return {
+          length: res.contentLength,
+          stream: res.readableStreamBody,
+          etag: res.etag,
+          metadata: res.metadata ?? {},
+          lastModified: res.lastModified,
+          versionId,
+        };
+      } catch (err) {
+        if (err.statusCode === 404) return null;
+        throw err;
+      }
+    },
+
+    async listDeleted(prefix) {
+      const activeNames = new Set();
+      const bestDeleted = new Map();
+      for await (const b of container.listBlobsFlat({
+        prefix,
+        includeVersions: true,
+        includeDeleted: true,
+        includeMetadata: true,
+      })) {
+        if (isActiveEntry(b)) {
+          activeNames.add(b.name);
+          bestDeleted.delete(b.name);
+          continue;
+        }
+        if (activeNames.has(b.name)) continue;
+        if (isBetterDeletedCandidate(b, bestDeleted.get(b.name))) {
+          bestDeleted.set(b.name, b);
+        }
+      }
+      return sortDeletedDesc([...bestDeleted.values()].map(toDeletedEntry));
+    },
+
+    async undelete(name, { readBuffer, assertAllowed } = {}) {
+      let best = null;
+      for await (const b of container.listBlobsFlat({
+        prefix: name,
+        includeVersions: true,
+        includeDeleted: true,
+        includeMetadata: true,
+      })) {
+        if (b.name !== name) continue;
+        if (isActiveEntry(b)) {
+          throw new AlreadyExistsError();
+        }
+        if (isBetterDeletedCandidate(b, best)) {
+          best = b;
+        }
+      }
+      if (!best) return null;
+
+      if (assertAllowed && best.properties?.contentLength !== undefined) {
+        assertAllowed(best.properties.contentLength);
+      }
+
+      if (best.deleted) {
+        await container.getBlockBlobClient(name).undelete();
+        if (!best.versionId) {
+          const props = await store.getProperties(name);
+          if (!props) return null;
+          return props;
+        }
+      }
+
+      const blob = await store.openReadVersion(name, best.versionId);
+      if (!blob) return null;
+      const body = readBuffer ? await readBuffer(blob) : await streamToBuffer(blob.stream);
+      const etag = await store.put(name, body, {
+        ifNotExists: true,
+        contentType: "application/json",
+        metadata: blob.metadata,
+      });
+      if (!etag) {
+        throw new AlreadyExistsError();
+      }
+      return {
+        etag,
+        size: body.length,
+        metadata: blob.metadata,
+        lastModified: new Date(),
+      };
+    },
   };
+  return store;
 }
 
-/** Non-persistent store for local development and tests. */
+export function createAzureBlobStore({ accountUrl, connectionString, containerName, clientId }) {
+  let service;
+  if (connectionString) {
+    service = BlobServiceClient.fromConnectionString(connectionString);
+  } else {
+    if (!accountUrl) throw new Error("AZURE_STORAGE_ACCOUNT_URL or AZURE_STORAGE_CONNECTION_STRING is required");
+    // In ACA a user-assigned identity is used (AZURE_CLIENT_ID); locally fall
+    // back to the developer's az login etc.
+    const credential = clientId
+      ? new ManagedIdentityCredential({ clientId })
+      : new DefaultAzureCredential();
+    service = new BlobServiceClient(accountUrl, credential);
+  }
+  const container = service.getContainerClient(containerName);
+  return createBlobStoreFromContainer(
+    container,
+    connectionString ? "azure-connection-string" : "azure-identity",
+  );
+}
+
+/** Non-persistent store for local development and tests (emulates Blob versioning). */
 export function createMemoryStore() {
-  const blobs = new Map(); // name -> { data, etag, metadata, lastModified }
+  const records = new Map(); // name -> { versions: [...] }
   let seq = 0;
-  const entry = (data, metadata = {}) => ({
+  let lastTick = 0n;
+
+  // Strictly monotonic RFC3339 timestamp with 7 fractional digits (100ns ticks).
+  const nextVersionId = () => {
+    const nowTick = BigInt(Date.now()) * 10000n;
+    lastTick = nowTick > lastTick ? nowTick : lastTick + 1n;
+    const ms = Number(lastTick / 10000n);
+    const rem = String(lastTick % 10000n).padStart(4, "0");
+    const iso = new Date(ms).toISOString(); // YYYY-MM-DDTHH:mm:ss.mmmZ
+    return `${iso.slice(0, -1)}${rem}Z`;
+  };
+
+  const makeVersion = (data, metadata = {}) => ({
+    versionId: nextVersionId(),
     data: Buffer.from(data),
     etag: `"0x${(++seq).toString(16).toUpperCase()}"`,
     metadata: { ...metadata },
     lastModified: new Date(),
+    isCurrentVersion: true,
+    deleted: false,
+    deletedAt: null,
   });
-  return {
+
+  const currentVersion = (name) => {
+    const rec = records.get(name);
+    if (!rec) return null;
+    for (let i = rec.versions.length - 1; i >= 0; i--) {
+      const v = rec.versions[i];
+      if (!v.deleted && v.isCurrentVersion) return v;
+    }
+    return null;
+  };
+
+  const appendVersion = (name, data, metadata = {}) => {
+    let rec = records.get(name);
+    if (!rec) {
+      rec = { versions: [] };
+      records.set(name, rec);
+    }
+    for (const v of rec.versions) v.isCurrentVersion = false;
+    const next = makeVersion(data, metadata);
+    rec.versions.push(next);
+    return next;
+  };
+
+  const store = {
     kind: "memory",
     async init() {},
     async ping() {},
     async openRead(name) {
-      const b = blobs.get(name);
+      const b = currentVersion(name);
       if (!b) return null;
       return {
         length: b.data.length,
@@ -166,45 +413,167 @@ export function createMemoryStore() {
       };
     },
     async exists(name) {
-      return blobs.has(name);
+      return currentVersion(name) !== null;
     },
     async getProperties(name) {
-      const b = blobs.get(name);
+      const b = currentVersion(name);
       if (!b) return null;
       return { etag: b.etag, size: b.data.length, metadata: { ...b.metadata }, lastModified: b.lastModified };
     },
     async put(name, data, { ifNotExists = false, ifMatch, metadata } = {}) {
-      if (ifNotExists && blobs.has(name)) return false;
-      if (ifMatch && (!blobs.has(name) || (ifMatch !== "*" && blobs.get(name).etag !== ifMatch))) {
+      const current = currentVersion(name);
+      if (ifNotExists && current) return false;
+      if (ifMatch && (!current || (ifMatch !== "*" && current.etag !== ifMatch))) {
         throw new PreconditionFailedError();
       }
-      const b = entry(data, metadata);
-      blobs.set(name, b);
-      return b.etag;
+      return appendVersion(name, data, metadata).etag;
     },
     async setMetadata(name, metadata, { ifMatch } = {}) {
-      const b = blobs.get(name);
-      if (!b) return null;
-      if (ifMatch && ifMatch !== "*" && b.etag !== ifMatch) throw new PreconditionFailedError();
-      const next = entry(b.data, metadata);
-      blobs.set(name, next);
-      return next.etag;
+      const current = currentVersion(name);
+      if (!current) return null;
+      if (ifMatch && ifMatch !== "*" && current.etag !== ifMatch) throw new PreconditionFailedError();
+      return appendVersion(name, current.data, metadata).etag;
     },
     async delete(name) {
-      return blobs.delete(name);
+      const current = currentVersion(name);
+      if (!current) return false;
+      // Match real Azure Blob Versioning + Azurite: deleting demotes the
+      // current version to a previous version with deleted: false / deletedAt: null.
+      current.isCurrentVersion = false;
+      return true;
     },
     async list(prefix) {
-      return [...blobs.entries()]
-        .filter(([name]) => name.startsWith(prefix))
-        .map(([name, b]) => ({
+      const out = [];
+      for (const name of records.keys()) {
+        if (!name.startsWith(prefix)) continue;
+        const b = currentVersion(name);
+        if (!b) continue;
+        out.push({
           name,
           size: b.data.length,
           etag: b.etag,
           metadata: { ...b.metadata },
           lastModified: b.lastModified,
-        }));
+        });
+      }
+      return out;
+    },
+    async listVersions(name, { limit = 50 } = {}) {
+      const cap = Math.max(1, Math.min(Number(limit) || 50, 50));
+      const rec = records.get(name);
+      if (!rec) return { exists: false, versions: [] };
+      const exists = currentVersion(name) !== null;
+      const versions = rec.versions
+        .filter((v) => !v.deleted)
+        .map((v) => ({
+          versionId: v.versionId,
+          isCurrentVersion: v.isCurrentVersion,
+          updatedAt: v.lastModified.toISOString(),
+          size: v.data.length,
+          metadata: { ...v.metadata },
+        }))
+        .sort(compareVersionsOrderDesc)
+        .slice(0, cap);
+      return { exists, versions };
+    },
+    async openReadVersion(name, versionId) {
+      const rec = records.get(name);
+      if (!rec) return null;
+      const v = rec.versions.find((entry) => !entry.deleted && entry.versionId === versionId);
+      if (!v) return null;
+      return {
+        length: v.data.length,
+        stream: Readable.from([Buffer.from(v.data)]),
+        etag: v.etag,
+        metadata: { ...v.metadata },
+        lastModified: v.lastModified,
+        versionId: v.versionId,
+      };
+    },
+    async listDeleted(prefix) {
+      const out = [];
+      for (const [name, rec] of records.entries()) {
+        if (!name.startsWith(prefix) || rec.versions.length === 0) continue;
+        if (currentVersion(name) !== null) continue;
+        let best = null;
+        for (const v of rec.versions) {
+          const cand = {
+            name,
+            versionId: v.versionId,
+            deleted: v.deleted,
+            metadata: v.metadata,
+            properties: {
+              contentLength: v.data.length,
+              lastModified: v.lastModified,
+              deletedOn: v.deletedAt,
+            },
+          };
+          if (isBetterDeletedCandidate(cand, best)) best = cand;
+        }
+        if (best) out.push(toDeletedEntry(best));
+      }
+      return sortDeletedDesc(out);
+    },
+    async undelete(name, { readBuffer, assertAllowed } = {}) {
+      if (currentVersion(name) !== null) throw new AlreadyExistsError();
+      const rec = records.get(name);
+      if (!rec || rec.versions.length === 0) return null;
+      let best = null;
+      let bestEntry = null;
+      for (const v of rec.versions) {
+        const cand = {
+          name,
+          versionId: v.versionId,
+          deleted: v.deleted,
+          metadata: v.metadata,
+          properties: {
+            contentLength: v.data.length,
+            lastModified: v.lastModified,
+            deletedOn: v.deletedAt,
+          },
+        };
+        if (isBetterDeletedCandidate(cand, best)) {
+          best = cand;
+          bestEntry = v;
+        }
+      }
+      if (!bestEntry) return null;
+      if (assertAllowed) {
+        assertAllowed(bestEntry.data.length);
+      }
+      if (bestEntry.deleted) {
+        bestEntry.deleted = false;
+        bestEntry.deletedAt = null;
+      }
+      const blob = await store.openReadVersion(name, bestEntry.versionId);
+      if (!blob) return null;
+      const body = readBuffer ? await readBuffer(blob) : await streamToBuffer(blob.stream);
+      const etag = await store.put(name, body, {
+        ifNotExists: true,
+        contentType: "application/json",
+        metadata: blob.metadata,
+      });
+      if (!etag) throw new AlreadyExistsError();
+      return {
+        etag,
+        size: body.length,
+        metadata: blob.metadata,
+        lastModified: new Date(),
+      };
+    },
+    /** Test-only helper to simulate Azure soft-deleted entries with deletedOn set. */
+    _markSoftDeleted(name, deletedAt = new Date()) {
+      const rec = records.get(name);
+      if (!rec) return false;
+      for (const v of rec.versions) {
+        v.isCurrentVersion = false;
+        v.deleted = true;
+        v.deletedAt = deletedAt;
+      }
+      return true;
     },
   };
+  return store;
 }
 
 /** Reads a whole stream into a Buffer (tests / small payloads only). */
