@@ -321,8 +321,9 @@ if ($binding.certificateId) {
 $armEndpoint = (Invoke-Az cloud show --query endpoints.resourceManager -o tsv).TrimEnd('/')
 $authArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName/authConfigs/current?api-version=2025-07-01"
 if ($appState) {
-    $liveAuthRaw = (& az rest --method GET --url $authArmUrl -o json 2>$null) | Out-String
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($liveAuthRaw)) {
+    $liveAuthRaw = (Invoke-Az rest --method GET --url $authArmUrl -o json) | Out-String
+    if ([string]::IsNullOrWhiteSpace($liveAuthRaw)) { throw 'Empty authConfig response; not redeploying without knowing the active secret reference.' }
+    if (-not [string]::IsNullOrWhiteSpace($liveAuthRaw)) {
         $liveAuth = $liveAuthRaw | ConvertFrom-Json
         $liveSecretName = if ($liveAuth.properties.identityProviders.azureActiveDirectory.registration.PSObject.Properties['clientSecretSettingName']) {
             "$($liveAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName)"
