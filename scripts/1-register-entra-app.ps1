@@ -273,9 +273,7 @@ if ($authConfig.authMode -ceq 'fic') {
     Write-Host "Auth mode: Federated Identity Credential (passwordless - zero Entra client secrets created)" -ForegroundColor Green
     $existingPassCreds = if ($app -and $app.PSObject.Properties['passwordCredentials']) { @($app.passwordCredentials) } else { @() }
     if ($existingPassCreds.Count -gt 0 -or $secret) {
-        $hints = Format-LegacySecretCleanupHints -AppId $appId -PasswordCredentials $existingPassCreds -HasLocalSecret ([bool]$secret)
-        Write-Host "`nLegacy secret(s) detected (kept for rollback until you verify FIC deployment):" -ForegroundColor Yellow
-        foreach ($line in $hints) { Write-Host $line -ForegroundColor Yellow }
+        Write-Host "`nLegacy secret(s) detected and kept for rollback. Do NOT delete them yet: run ./2-deploy-infra.ps1 -UseClientSecret:`$false first, verify a fresh incognito sign-in, then use the cleanup commands script 2 prints." -ForegroundColor Yellow
     }
 } else {
     Write-Host "Auth mode: clientSecret (legacy fallback)" -ForegroundColor Yellow
