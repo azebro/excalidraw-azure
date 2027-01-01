@@ -1571,6 +1571,213 @@ try {
   await lbCtx.close();
   results.libraryUserSwitchAndSignOut = true;
 
+  // 32. Drawing thumbnails: auto-upload on save, live render in List & Grid, placeholder, duplicate copy, 304, delete cleanup.
+  step("32. Drawing thumbnails lifecycle (List/Grid, placeholder, duplicate, 304, delete)");
+  const tCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const t = await tCtx.newPage();
+  t.on("pageerror", (e) => errors.push(`T: ${e.message}`));
+  const thumbReqs = [];
+  t.on("response", (res) => {
+    const m = res.url().match(/\/api\/v2\/me\/drawings\/([^/?]+)\/thumbnail/);
+    if (m) {
+      thumbReqs.push({
+        method: res.request().method(),
+        id: m[1],
+        status: res.status(),
+        ifNoneMatch: res.request().headers()["if-none-match"] || "",
+      });
+    }
+  });
+  await t.goto(BASE + "/");
+  await t.waitForSelector("canvas", { timeout: 20000 });
+  await t.waitForTimeout(800);
+
+  // Create a drawing without a thumbnail (placeholder test).
+  const legacyDoc = await t.evaluate(async () => {
+    const r = await fetch("/api/v2/me/drawings?name=Legacy+No+Thumb", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} }),
+    });
+    return r.json();
+  });
+
+  // Draw a visible shape, open My drawings, save as "Thumb Alpha" and keep dialog open to verify live seed update.
+  await draw(t, 400, 300);
+  await openDialog(t);
+  await t.locator(".CloudDrawingsDialog__save input").fill("Thumb Alpha");
+  await t.locator(".CloudDrawingsDialog__save button", { hasText: /Save to My drawings/i }).click();
+
+  const thumbAlphaRow = t.locator('[data-testid="cloud-drawing-item"]').filter({ hasText: "Thumb Alpha" }).first();
+  await thumbAlphaRow.waitFor({ timeout: 10000 });
+  const thumbAlphaId = await thumbAlphaRow.getAttribute("data-drawing-id");
+  const thumbAlphaImg = thumbAlphaRow.getByTestId("cloud-drawing-thumbnail-img");
+  await thumbAlphaImg.waitFor({ timeout: 15000 });
+  assert.ok(
+    await thumbAlphaImg.evaluate((el) => el.complete && el.naturalWidth > 0),
+    "Thumb Alpha image must render live with naturalWidth > 0",
+  );
+  assert.ok(
+    thumbReqs.some((r) => r.method === "PUT" && r.id === thumbAlphaId && r.status === 200),
+    "Saving drawing must PUT thumbnail and get 200",
+  );
+
+  // Legacy drawing without thumbnail displays clean placeholder.
+  const legacyRow = t.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${legacyDoc.id}"]`);
+  await legacyRow.getByTestId("cloud-drawing-thumbnail-placeholder").waitFor({ timeout: 10000 });
+  assert.equal(await legacyRow.getByTestId("cloud-drawing-thumbnail-img").count(), 0);
+
+  // Toggle Grid view & verify persistence across reopen.
+  await t.getByTestId("cloud-drawings-view-grid").click();
+  assert.equal(await t.getByTestId("cloud-drawings-view-grid").getAttribute("aria-pressed"), "true");
+  await t.locator(".CloudDrawingsDialog__group-items--grid").first().waitFor({ timeout: 5000 });
+  await thumbAlphaRow.getByTestId("cloud-drawing-thumbnail-img").waitFor({ timeout: 5000 });
+  await closeDialog(t);
+  await openDialog(t);
+  assert.equal(await t.getByTestId("cloud-drawings-view-grid").getAttribute("aria-pressed"), "true", "Grid view preference persists");
+  await t.getByTestId("cloud-drawings-view-list").click();
+  assert.equal(await t.getByTestId("cloud-drawings-view-list").getAttribute("aria-pressed"), "true");
+
+  // Duplicate copies thumbnail.
+  const thumbAlphaById = t.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${thumbAlphaId}"]`);
+  await thumbAlphaById.getByTestId("cloud-drawing-duplicate").click();
+  const thumbDupRow = t.locator('[data-testid="cloud-drawing-item"]').filter({ hasText: "Thumb Alpha (copy)" }).first();
+  await thumbDupRow.waitFor({ timeout: 10000 });
+  const dupId = await thumbDupRow.getAttribute("data-drawing-id");
+  await thumbDupRow.getByTestId("cloud-drawing-thumbnail-img").waitFor({ timeout: 10000 });
+  assert.ok(
+    thumbReqs.some((r) => r.method === "GET" && r.id === dupId && r.status === 200),
+    "Duplicated drawing must have copied thumbnail",
+  );
+
+  // Rename changes drawing ETag while thumbnail stays identical -> conditional GET returns 304 Not Modified.
+  thumbReqs.length = 0;
+  await thumbAlphaById.locator(".CloudDrawingsDialog__item-action", { hasText: "Rename" }).click();
+  const thumbRenameInput = thumbAlphaById.getByTestId("cloud-drawing-rename-input");
+  await thumbRenameInput.fill("Thumb Alpha Renamed");
+  await thumbRenameInput.press("Enter");
+  const renamedRow = t.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${thumbAlphaId}"]`);
+  await renamedRow.filter({ hasText: "Thumb Alpha Renamed" }).waitFor({ timeout: 10000 });
+  await t.waitForTimeout(1000);
+  assert.ok(
+    thumbReqs.some((r) => r.method === "GET" && r.id === thumbAlphaId && r.status === 304 && r.ifNoneMatch.length > 0),
+    `Expected 304 revalidation for ${thumbAlphaId}, got: ${JSON.stringify(thumbReqs)}`,
+  );
+  await renamedRow.getByTestId("cloud-drawing-thumbnail-img").waitFor({ timeout: 5000 });
+
+  // Delete removes thumbnail blob (404 afterward).
+  t.once("dialog", (d) => d.accept());
+  await renamedRow.locator(".CloudDrawingsDialog__item-action--danger").click();
+  await renamedRow.waitFor({ state: "detached", timeout: 10000 });
+  // Delete removes thumbnail blob (bypass browser HTTP cache to assert server 404).
+  const delStatus = await t.evaluate(async (id) => {
+    const r = await fetch(`/api/v2/me/drawings/${id}/thumbnail`, { cache: "no-store" });
+    return r.status;
+  }, thumbAlphaId);
+  assert.equal(delStatus, 404, "Deleted drawing thumbnail must return 404");
+
+  // Clean up test drawings created in #32.
+  await t.evaluate(async (ids) => {
+    for (const id of ids) {
+      await fetch(`/api/v2/me/drawings/${id}`, { method: "DELETE" });
+    }
+  }, [legacyDoc.id, dupId]);
+  await tCtx.close();
+  results.drawingThumbnailsLifecycle = true;
+
+  // 33. Lazy thumbnail loading (IntersectionObserver) & mobile 375x812 check in List and Grid.
+  step("33. Lazy thumbnail loading & mobile 375x812 check (List/Grid)");
+  const lzCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const lz = await lzCtx.newPage();
+  lz.on("pageerror", (e) => errors.push(`LZ: ${e.message}`));
+  await lz.goto(BASE + "/");
+  await lz.waitForSelector("canvas", { timeout: 20000 });
+
+  // Valid 1x1 PNG (67 bytes).
+  const onePxPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const seededIds = await lz.evaluate(async (b64) => {
+    const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const ids = [];
+    for (let i = 1; i <= 18; i++) {
+      const r = await fetch(`/api/v2/me/drawings?name=${encodeURIComponent(`Lazy ${String(i).padStart(2, "0")}`)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "excalidraw", version: 2, elements: [], appState: {}, files: {} }),
+      });
+      const d = await r.json();
+      await fetch(`/api/v2/me/drawings/${d.id}/thumbnail`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/png" },
+        body: bin,
+      });
+      ids.push(d.id);
+    }
+    return ids;
+  }, onePxPngB64);
+
+  const lazyFetched = new Set();
+  lz.on("request", (req) => {
+    const m = req.url().match(/\/api\/v2\/me\/drawings\/([^/?]+)\/thumbnail/);
+    if (m && req.method() === "GET") lazyFetched.add(m[1]);
+  });
+  await lz.reload();
+  await lz.waitForSelector("canvas", { timeout: 20000 });
+  await openDialog(lz);
+  await lz.locator(".CloudDrawingsDialog__list--scroll").waitFor({ timeout: 10000 });
+  await lz.waitForTimeout(1000);
+  const initialFetchedCount = lazyFetched.size;
+  assert.ok(initialFetchedCount > 0, "Visible top thumbnails must be fetched on open");
+  assert.ok(
+    initialFetchedCount < seededIds.length,
+    `Expected lazy loading (< ${seededIds.length} fetched on open), got ${initialFetchedCount}`,
+  );
+
+  // Pick a drawing that was NOT fetched initially (regardless of timestamp tie-break order).
+  const offscreenId = seededIds.find((id) => !lazyFetched.has(id));
+  assert.ok(offscreenId, "Expected at least one seeded drawing to remain unfetched initially");
+
+  // Scroll the unfetched drawing into view -> lazy fetch triggers and decoded image renders.
+  const offscreenRow = lz.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${offscreenId}"]`);
+  await offscreenRow.scrollIntoViewIfNeeded();
+  await lz.waitForTimeout(1200);
+  assert.ok(
+    lazyFetched.has(offscreenId) && lazyFetched.size > initialFetchedCount,
+    `Expected scrolling to fetch ${offscreenId} (before=${initialFetchedCount}, after=${lazyFetched.size})`,
+  );
+  const offscreenThumbImg = offscreenRow.getByTestId("cloud-drawing-thumbnail-img");
+  await offscreenThumbImg.waitFor({ timeout: 10000 });
+  assert.ok(
+    await offscreenThumbImg.evaluate((el) => el.complete && el.naturalWidth > 0),
+    "Scrolled-in thumbnail must finish decoding with naturalWidth > 0",
+  );
+
+  // Mobile 375x812 zero-overflow check in BOTH List and Grid views.
+  await lz.setViewportSize({ width: 375, height: 812 });
+  await lz.waitForTimeout(300);
+  const listOverflow = await lz.evaluate(() => {
+    const d = document.querySelector(".CloudDrawingsDialog");
+    return d ? d.scrollWidth > d.clientWidth + 4 : false;
+  });
+  assert.equal(listOverflow, false, "List view with thumbnails must not overflow horizontally at 375x812");
+
+  await lz.getByTestId("cloud-drawings-view-grid").click();
+  await lz.locator(".CloudDrawingsDialog__group-items--grid").first().waitFor({ timeout: 5000 });
+  await lz.waitForTimeout(300);
+  const gridOverflow = await lz.evaluate(() => {
+    const d = document.querySelector(".CloudDrawingsDialog");
+    return d ? d.scrollWidth > d.clientWidth + 4 : false;
+  });
+  assert.equal(gridOverflow, false, "Grid view with thumbnails must not overflow horizontally at 375x812");
+
+  // Clean up seeded lazy test drawings.
+  await lz.evaluate(async (ids) => {
+    for (const id of ids) {
+      await fetch(`/api/v2/me/drawings/${id}`, { method: "DELETE" });
+    }
+  }, seededIds);
+  await lzCtx.close();
+  results.drawingThumbnailsLazyAndMobile = true;
+
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });
 } catch (err) {

@@ -1,3 +1,4 @@
+import clsx from "clsx";
 import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
 import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
 import { TextField } from "@excalidraw/excalidraw/components/TextField";
@@ -20,7 +21,7 @@ import {
   plural,
   toWorkspaceId,
 } from "./cloudDrawingsHelpers";
-import { userIcon } from "./cloudDrawingsIcons";
+import { gridViewIcon, listViewIcon, userIcon } from "./cloudDrawingsIcons";
 import { DrawingRow } from "./DrawingRow";
 import { TrashView } from "./TrashView";
 import { VersionHistoryView } from "./VersionHistoryView";
@@ -28,6 +29,7 @@ import { WorkspacesManager } from "./WorkspacesManager";
 
 import type { SaveState } from "./cloudDrawingsAtoms";
 import type { SortOrder } from "./cloudDrawingsHelpers";
+import type { ThumbnailCache } from "./thumbnailCache";
 import type {
   ActiveCloudDrawing,
   CloudDrawingInfo,
@@ -88,6 +90,8 @@ export const CloudDrawingsDialog = (props: {
     copyName: string,
   ) => Promise<void>;
   onSignOut: () => Promise<void>;
+  thumbnailCache: ThumbnailCache;
+  onInvalidateThumbnail: (id: string) => void;
 }) => {
   const {
     active,
@@ -117,6 +121,16 @@ export const CloudDrawingsDialog = (props: {
   const [mutationInFlight, setMutationInFlight] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortOrder, setSortOrder] = useState<SortOrder>("updated");
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    try {
+      return localStorage.getItem("excalidraw-azure-drawings-view") === "grid"
+        ? "grid"
+        : "list";
+    } catch {
+      return "list";
+    }
+  });
+  const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
   // Collapse state lives only as long as the dialog is open.
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -461,6 +475,13 @@ export const CloudDrawingsDialog = (props: {
 
   const selectedSet = useMemo(() => new Set(selected), [selected]);
 
+  const handleViewModeChange = (next: "list" | "grid") => {
+    setViewMode(next);
+    try {
+      localStorage.setItem("excalidraw-azure-drawings-view", next);
+    } catch {}
+  };
+
   const drawingsView = (
     <>
       <div className="CloudDrawingsDialog__filters">
@@ -495,6 +516,38 @@ export const CloudDrawingsDialog = (props: {
           <option value="updated">Last modified</option>
           <option value="name">Name (A–Z)</option>
         </select>
+        <div
+          className="CloudDrawingsDialog__view-toggle"
+          role="group"
+          aria-label="View mode"
+        >
+          <button
+            type="button"
+            className={clsx("CloudDrawingsDialog__view-btn", {
+              "CloudDrawingsDialog__view-btn--active": viewMode === "list",
+            })}
+            aria-label="List view"
+            aria-pressed={viewMode === "list"}
+            title="List view"
+            data-testid="cloud-drawings-view-list"
+            onClick={() => handleViewModeChange("list")}
+          >
+            {listViewIcon}
+          </button>
+          <button
+            type="button"
+            className={clsx("CloudDrawingsDialog__view-btn", {
+              "CloudDrawingsDialog__view-btn--active": viewMode === "grid",
+            })}
+            aria-label="Grid view"
+            aria-pressed={viewMode === "grid"}
+            title="Grid view"
+            data-testid="cloud-drawings-view-grid"
+            onClick={() => handleViewModeChange("grid")}
+          >
+            {gridViewIcon}
+          </button>
+        </div>
       </div>
 
       {drawings !== null && (
@@ -621,7 +674,8 @@ export const CloudDrawingsDialog = (props: {
       )}
 
       <div
-        className="CloudDrawingsDialog__list"
+        ref={setListEl}
+        className="CloudDrawingsDialog__list CloudDrawingsDialog__list--scroll"
         aria-busy={drawings === null}
         onDragOver={(event) => dragging && event.stopPropagation()}
         onDrop={(event) => {
@@ -712,74 +766,84 @@ export const CloudDrawingsDialog = (props: {
                         : "No drawings outside workspaces."}
                     </div>
                   ) : (
-                    group.drawings.map((drawing) => (
-                      <DrawingRow
-                        key={drawing.id}
-                        drawing={drawing}
-                        active={active}
-                        busy={effectiveBusy}
-                        selected={selectedSet}
-                        targets={targets}
-                        isDeletingWorkspace={Boolean(
-                          group.workspace?.deleteMode,
-                        )}
-                        onToggleSelected={toggleSelected}
-                        onOpen={(d) =>
-                          run(async () => {
-                            if (await props.onOpen(d)) {
-                              props.onClose();
-                            }
-                          })
-                        }
-                        onMove={move}
-                        onRename={(d, nextName) =>
-                          run(async () => {
-                            try {
-                              await props.onRename(d, nextName);
-                            } finally {
-                              await refresh();
-                            }
-                          })
-                        }
-                        onDuplicate={(d) =>
-                          run(async () => {
-                            const created = await props.onDuplicate(d);
-                            await refresh();
-                            if (created.id !== d.id) {
-                              setNotice(`Duplicated "${d.name}".`);
-                            }
-                          })
-                        }
-                        onHistory={(d) => {
-                          setError("");
-                          setNotice("");
-                          setHistoryDrawing(d);
-                          setView("history");
-                        }}
-                        onDelete={(d) => {
-                          if (
-                            window.confirm(
-                              `Delete "${d.name}" from My drawings?${
-                                d.id === active?.id
-                                  ? " The canvas keeps its content but will no longer be saved."
-                                  : ""
-                              }`,
-                            )
-                          ) {
+                    <div
+                      className={clsx("CloudDrawingsDialog__group-items", {
+                        "CloudDrawingsDialog__group-items--grid":
+                          viewMode === "grid",
+                      })}
+                    >
+                      {group.drawings.map((drawing) => (
+                        <DrawingRow
+                          key={drawing.id}
+                          drawing={drawing}
+                          active={active}
+                          busy={effectiveBusy}
+                          selected={selectedSet}
+                          targets={targets}
+                          viewMode={viewMode}
+                          thumbnailCache={props.thumbnailCache}
+                          scrollRoot={listEl}
+                          isDeletingWorkspace={Boolean(
+                            group.workspace?.deleteMode,
+                          )}
+                          onToggleSelected={toggleSelected}
+                          onOpen={(d) =>
                             run(async () => {
-                              await props.onDelete(d);
-                              await refresh();
-                            });
+                              if (await props.onOpen(d)) {
+                                props.onClose();
+                              }
+                            })
                           }
-                        }}
-                        onDragStart={setDragging}
-                        onDragEnd={() => {
-                          setDragging(null);
-                          setDropTarget(null);
-                        }}
-                        onRenameEscape={handleRenameEscape}
-                      />
-                    ))
+                          onMove={move}
+                          onRename={(d, nextName) =>
+                            run(async () => {
+                              try {
+                                await props.onRename(d, nextName);
+                              } finally {
+                                await refresh();
+                              }
+                            })
+                          }
+                          onDuplicate={(d) =>
+                            run(async () => {
+                              const created = await props.onDuplicate(d);
+                              await refresh();
+                              if (created.id !== d.id) {
+                                setNotice(`Duplicated "${d.name}".`);
+                              }
+                            })
+                          }
+                          onHistory={(d) => {
+                            setError("");
+                            setNotice("");
+                            setHistoryDrawing(d);
+                            setView("history");
+                          }}
+                          onDelete={(d) => {
+                            if (
+                              window.confirm(
+                                `Delete "${d.name}" from My drawings?${
+                                  d.id === active?.id
+                                    ? " The canvas keeps its content but will no longer be saved."
+                                    : ""
+                                }`,
+                              )
+                            ) {
+                              run(async () => {
+                                await props.onDelete(d);
+                                await refresh();
+                              });
+                            }
+                          }}
+                          onDragStart={setDragging}
+                          onDragEnd={() => {
+                            setDragging(null);
+                            setDropTarget(null);
+                          }}
+                          onRenameEscape={handleRenameEscape}
+                        />
+                      ))}
+                    </div>
                   ))}
               </section>
             );
@@ -792,7 +856,11 @@ export const CloudDrawingsDialog = (props: {
   return (
     <Dialog
       className="CloudDrawingsDialog"
-      size={view === "history" ? "wide" : "regular"}
+      size={
+        view === "history" || (view === "drawings" && viewMode === "grid")
+          ? "wide"
+          : "regular"
+      }
       onCloseRequest={() => {
         if (escapeSuppressedRef.current || backupInFlight || mutationInFlight) {
           return;
@@ -1030,7 +1098,8 @@ export const CloudDrawingsDialog = (props: {
       ) : view === "trash" ? (
         <TrashView
           busy={effectiveBusy}
-          onRestored={async () => {
+          onRestored={async (restored) => {
+            props.onInvalidateThumbnail(restored.id);
             await refresh();
           }}
           onMutationStateChange={setMutationInFlight}

@@ -42,6 +42,8 @@ const routes = [
   { method: "POST", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, kind: "drawing", handler: createDrawing },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: getDrawing },
   { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, kind: "drawing", handler: putDrawing },
+  { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}/thumbnail/?$`), auth: true, handler: getThumbnail },
+  { method: "PUT", re: new RegExp(`^${API}/me/drawings/${ID}/thumbnail/?$`), auth: true, kind: "thumbnail", handler: putThumbnail },
   { method: "POST", re: new RegExp(`^${API}/me/drawings/${ID}/duplicate$`), auth: true, kind: "drawing", handler: duplicateDrawing },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}/versions/?$`), auth: true, handler: listDrawingVersions },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}/versions/${VERSION_SEG}$`), auth: true, handler: getDrawingVersion },
@@ -65,6 +67,9 @@ const MAX_NAME_LENGTH = 120;
 const MAX_VERSIONS = 50;
 const MAX_LIBRARY_ITEMS = 5000;
 const DEFAULT_LIBRARY_LIMIT = 10 * 1024 * 1024;
+const DEFAULT_THUMBNAIL_LIMIT = 256 * 1024;
+const MAX_THUMBNAIL_DIMENSION = 4096;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const DEFAULT_NAME = "Untitled drawing";
 const META_LIMIT = 8 * 1024;
 
@@ -107,7 +112,7 @@ export function getUser(req, devUserId) {
 }
 
 export function createApiHandler({ store, limits, budget, logger = console, devUserId }) {
-  const effectiveLimits = { library: DEFAULT_LIBRARY_LIMIT, ...limits };
+  const effectiveLimits = { library: DEFAULT_LIBRARY_LIMIT, thumbnail: DEFAULT_THUMBNAIL_LIMIT, ...limits };
   const workspaces = createWorkspaceService(store);
   return async function handle(req, res) {
     const url = new URL(req.url, "http://localhost");
@@ -135,7 +140,7 @@ export function createApiHandler({ store, limits, budget, logger = console, devU
       return true;
     }
     const limit = route.kind === "meta" ? META_LIMIT : route.kind ? effectiveLimits[route.kind] : 0;
-    const ctx = { req, res, store, workspaces, logger, limit, budget, user, query: url.searchParams, heldBytes: 0 };
+    const ctx = { req, res, store, workspaces, logger, limit, limits: effectiveLimits, budget, user, query: url.searchParams, heldBytes: 0 };
     try {
       await route.handler(ctx, ...params);
     } catch (err) {
@@ -237,8 +242,101 @@ async function touchFlatFile(ctx, id) {
 
 const drawingsPrefix = (user) => `users/${user.id}/drawings/`;
 const libraryBlobName = (user) => `users/${user.id}/library.json`;
+const thumbnailBlobName = (user, id) => `users/${user.id}/thumbnails/${id}`;
 
 const normalizeEtag = (etag) => String(etag ?? "").trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
+
+function matchesIfNoneMatch(header, etag) {
+  if (typeof header !== "string") return false;
+  const target = normalizeEtag(etag);
+  if (!target) return false;
+  for (const raw of header.split(",")) {
+    const token = raw.trim();
+    if (!token) continue;
+    if (token === "*" || normalizeEtag(token) === target) return true;
+  }
+  return false;
+}
+
+function detectThumbnailMime(buf) {
+  if (!Buffer.isBuffer(buf)) return null;
+  // PNG: 8-byte signature + 4-byte IHDR length (13) + "IHDR" + width + height + 5 bytes (>= 33 bytes).
+  if (
+    buf.length >= 33 &&
+    buf.subarray(0, 8).equals(PNG_SIG) &&
+    buf.readUInt32BE(8) === 13 &&
+    buf.toString("ascii", 12, 16) === "IHDR"
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (
+      width >= 1 &&
+      width <= MAX_THUMBNAIL_DIMENSION &&
+      height >= 1 &&
+      height <= MAX_THUMBNAIL_DIMENSION
+    ) {
+      return "image/png";
+    }
+    return null;
+  }
+  // WebP: "RIFF" + uint32LE file size + "WEBP" + ("VP8 " | "VP8L" | "VP8X") + uint32LE chunk size (>= 20 bytes).
+  if (
+    buf.length >= 20 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    const chunk = buf.toString("ascii", 12, 16);
+    const riffSize = buf.readUInt32LE(4);
+    const chunkSize = buf.readUInt32LE(16);
+    if (riffSize < 12 || riffSize + 8 > buf.length || chunkSize + 20 > buf.length) {
+      return null;
+    }
+    let width = 0;
+    let height = 0;
+    if (chunk === "VP8 ") {
+      // Lossy keyframe: 3-byte frame tag (bit 0 = 0), 3-byte start code 0x9d 0x01 0x2a, LE16 w/h (14-bit).
+      if (
+        chunkSize < 10 ||
+        buf.length < 30 ||
+        (buf[20] & 0x01) !== 0 ||
+        buf[23] !== 0x9d ||
+        buf[24] !== 0x01 ||
+        buf[25] !== 0x2a
+      ) {
+        return null;
+      }
+      width = buf.readUInt16LE(26) & 0x3fff;
+      height = buf.readUInt16LE(28) & 0x3fff;
+    } else if (chunk === "VP8L") {
+      // Lossless: signature 0x2f, then 14-bit (width-1) and 14-bit (height-1).
+      if (chunkSize < 5 || buf.length < 25 || buf[20] !== 0x2f) {
+        return null;
+      }
+      const bits = buf.readUInt32LE(21);
+      width = (bits & 0x3fff) + 1;
+      height = ((bits >>> 14) & 0x3fff) + 1;
+    } else if (chunk === "VP8X") {
+      // Extended: 4-byte flags/reserved, 24-bit LE (width-1), 24-bit LE (height-1).
+      if (chunkSize < 10 || buf.length < 30) {
+        return null;
+      }
+      width = buf.readUIntLE(24, 3) + 1;
+      height = buf.readUIntLE(27, 3) + 1;
+    } else {
+      return null;
+    }
+    if (
+      width >= 1 &&
+      width <= MAX_THUMBNAIL_DIMENSION &&
+      height >= 1 &&
+      height <= MAX_THUMBNAIL_DIMENSION
+    ) {
+      return "image/webp";
+    }
+    return null;
+  }
+  return null;
+}
 
 function parseVersionId(raw) {
   let decoded;
@@ -269,13 +367,13 @@ function parseVersionId(raw) {
   return decoded;
 }
 
-async function readBlobBuffer(ctx, blob) {
-  const { limit, budget } = ctx;
+async function readBlobBuffer(ctx, blob, maxBytes = ctx.limit) {
+  const { budget } = ctx;
   let consumed = false;
   const noopError = () => {};
   blob.stream.on("error", noopError);
   try {
-    if (!Number.isSafeInteger(blob.length) || blob.length < 0 || blob.length > limit) {
+    if (!Number.isSafeInteger(blob.length) || blob.length < 0 || blob.length > maxBytes) {
       throw new PayloadTooLarge();
     }
     if (!budget.tryAcquire(blob.length)) {
@@ -599,6 +697,76 @@ async function getDrawing({ res, store, user }, id) {
   await pipeline(blob.stream, res);
 }
 
+const THUMBNAIL_BASE_HEADERS = {
+  "Cache-Control": "private, max-age=300",
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy": "default-src 'none'; sandbox",
+};
+
+async function getThumbnail({ req, res, store, user }, id) {
+  const thumbName = thumbnailBlobName(user, id);
+  const ifNoneMatch = req.headers["if-none-match"];
+  if (typeof ifNoneMatch === "string" && ifNoneMatch.trim() !== "") {
+    const props = await store.getProperties(thumbName);
+    if (!props) return json(res, 404, { error: "Thumbnail not found" });
+    if (matchesIfNoneMatch(ifNoneMatch, props.etag)) {
+      res.writeHead(304, { ...THUMBNAIL_BASE_HEADERS, ETag: props.etag });
+      res.end();
+      return;
+    }
+  }
+  const blob = await store.openRead(thumbName);
+  if (!blob) return json(res, 404, { error: "Thumbnail not found" });
+  // Defense-in-depth MIME allowlist: never serve unexpected types (e.g. SVG) from this origin.
+  const contentType =
+    blob.contentType === "image/webp" || blob.contentType === "image/png"
+      ? blob.contentType
+      : "application/octet-stream";
+  res.writeHead(200, {
+    ...THUMBNAIL_BASE_HEADERS,
+    "Content-Type": contentType,
+    "Content-Length": blob.length,
+    ETag: blob.etag,
+  });
+  await pipeline(blob.stream, res);
+}
+
+async function putThumbnail(ctx, id) {
+  const { req, res, store, user } = ctx;
+  const rawCt = req.headers["content-type"];
+  const declaredMime = typeof rawCt === "string" ? rawCt.split(";")[0].trim().toLowerCase() : "";
+  if (
+    declaredMime &&
+    declaredMime !== "image/png" &&
+    declaredMime !== "image/webp" &&
+    declaredMime !== "application/octet-stream"
+  ) {
+    req.resume();
+    throw new BadRequest("Thumbnail must be image/png or image/webp");
+  }
+  if (!(await store.exists(`${drawingsPrefix(user)}${id}`))) {
+    req.resume();
+    return notFound(res);
+  }
+  const body = await readBody(ctx);
+  const detectedMime = detectThumbnailMime(body);
+  if (!detectedMime) {
+    throw new BadRequest("Body must be a valid PNG or WebP image");
+  }
+  if ((declaredMime === "image/png" || declaredMime === "image/webp") && declaredMime !== detectedMime) {
+    throw new BadRequest("Content-Type does not match image bytes");
+  }
+  const etag = await store.put(thumbnailBlobName(user, id), body, { contentType: detectedMime });
+  res.setHeader("ETag", etag);
+  json(res, 200, {
+    id,
+    contentType: detectedMime,
+    size: body.length,
+    etag,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 async function putDrawing(ctx, id) {
   const { req, res, store, user, query } = ctx;
   const blobName = `${drawingsPrefix(user)}${id}`;
@@ -650,6 +818,18 @@ async function duplicateDrawing(ctx, id) {
           logger.error(`[api] assigning duplicated drawing to a workspace failed: ${err?.message ?? err}`);
           throw new HttpError(503, "Could not save the drawing to the workspace, retry shortly", { retryAfter: 2 });
         }
+      }
+      try {
+        const thumbBlob = await store.openRead(thumbnailBlobName(user, id));
+        if (thumbBlob) {
+          const thumbBytes = await readBlobBuffer(ctx, thumbBlob, ctx.limits.thumbnail);
+          const thumbMime = detectThumbnailMime(thumbBytes);
+          if (thumbMime) {
+            await store.put(thumbnailBlobName(user, newId), thumbBytes, { contentType: thumbMime });
+          }
+        }
+      } catch (err) {
+        logger.warn(`[api] could not copy thumbnail for duplicated drawing ${newId}: ${err?.message ?? err}`);
       }
       res.setHeader("ETag", etag);
       return json(
@@ -724,6 +904,10 @@ async function restoreDrawingVersion(ctx, id, rawVersionId) {
     contentType: "application/json",
     metadata: nameMetadata(name),
   });
+  // Best-effort: remove stale thumbnail from before restore.
+  await store
+    .delete(thumbnailBlobName(user, id))
+    .catch((err) => ctx.logger.warn(`[api] could not remove stale thumbnail for ${id}: ${err?.message ?? err}`));
   res.setHeader("ETag", etag);
   json(
     res,
@@ -835,8 +1019,8 @@ async function renameWorkspace(ctx, id) {
   json(ctx.res, 200, await ctx.workspaces.rename(ctx.user.id, id, parsed.name));
 }
 
-async function deleteWorkspace({ res, workspaces, user, query }, id) {
-  await workspaces.delete(user.id, id, query.get("drawings") ?? undefined);
+async function deleteWorkspace({ res, workspaces, logger, user, query }, id) {
+  await workspaces.delete(user.id, id, query.get("drawings") ?? undefined, logger);
   res.writeHead(204, { "Cache-Control": "no-store" });
   res.end();
 }

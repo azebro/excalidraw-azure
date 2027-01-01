@@ -37,9 +37,9 @@ Browser ──HTTPS──> ACA ingress ──> Easy Auth (Entra ID) ──> web 
   inline rename, server-side duplicate, client-side ZIP backup
   export/import (with preview, collision copies, and ZIP-bomb guards),
   append-vs-replace when dropping `.excalidraw` files onto a canvas,
-  in-app version history & trash restore, and cloud-synced Excalidraw
-  shape libraries across devices. Group drawings into personal
-  **workspaces**; anything not in one shows under **Personal**.
+  in-app version history & trash restore, lazy raster drawing thumbnails
+  with a **List / Grid** toggle, and cloud-synced Excalidraw shape
+  libraries across devices. Group drawings into personal **workspaces**; anything not in one shows under **Personal**.
 - Share links and collaboration rooms are end-to-end encrypted in the
   browser, so the server only stores ciphertext. My drawings are stored as
   plain JSON, protected by sign-in, per-user scoping and Azure encryption
@@ -166,7 +166,7 @@ build logs are saved to `scripts/logs/`.
 ## Local development & tests
 
 ```powershell
-cd backend; npm install; npm test                  # 45 unit tests (in-memory store)
+cd backend; npm install; npm test                  # 48 unit tests (in-memory store)
 
 # Integration against Azurite (Blob emulator, pinned in backend/devDependencies;
 # enable Blob versioning to match Azure storage.bicep):
@@ -189,9 +189,10 @@ menu status indicator, `keepalive` flush and reload ETag reconciliation,
 safe sign-out flows, search/sort/summary/inline rename, duplicate, ZIP
 backup export/import round-trip, drag-and-drop append vs replace, version
 history burst grouping/read-only preview/open-as-copy/restore/`If-Match`,
-recently deleted restore, 375×812 mobile layout, and cloud-synced shape
+recently deleted restore, 375×812 mobile layout, cloud-synced shape
 libraries across browsers, stale-tab merge, `#addLibrary=`, user-switch
-isolation, and sign-out cleanup):
+isolation, sign-out cleanup, and lazy raster thumbnails with List/Grid
+view, `304` revalidation, duplicate copy, and delete cleanup):
 
 1. Build the frontend the same way `web/Dockerfile` does, outside the repo
    (or `docker build --target build web` and copy out

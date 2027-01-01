@@ -12,12 +12,14 @@ import { DefaultAzureCredential, ManagedIdentityCredential } from "@azure/identi
 //   users/<userId>/workspaces.json      per-user workspaces + drawing ->
 //                                       workspace assignments (workspaces.js)
 //   users/<userId>/library.json         per-user synced Excalidraw shape library
+//   users/<userId>/thumbnails/<id>      optional PNG/WebP raster thumbnail
+//                                       (max 256 KiB)
 //
 // Store interface:
 //   init({createContainer}) / ping()
-//   openRead(name) -> { length, stream, etag, metadata, lastModified } | null
+//   openRead(name) -> { length, stream, etag, contentType, metadata, lastModified } | null
 //   exists(name) -> boolean
-//   getProperties(name) -> { etag, size, metadata, lastModified } | null
+//   getProperties(name) -> { etag, size, contentType, metadata, lastModified } | null
 //   put(name, buffer, {ifNotExists, ifMatch, contentType, metadata})
 //     -> etag (string) | false when ifNotExists and the blob already existed;
 //        throws PreconditionFailedError when ifMatch does not match
@@ -139,6 +141,7 @@ export function createBlobStoreFromContainer(container, kind = "azure-custom") {
           length: res.contentLength,
           stream: res.readableStreamBody,
           etag: res.etag,
+          contentType: res.contentType ?? "application/octet-stream",
           metadata: res.metadata ?? {},
           lastModified: res.lastModified,
         };
@@ -155,7 +158,13 @@ export function createBlobStoreFromContainer(container, kind = "azure-custom") {
     async getProperties(name) {
       try {
         const p = await container.getBlockBlobClient(name).getProperties();
-        return { etag: p.etag, size: p.contentLength, metadata: p.metadata ?? {}, lastModified: p.lastModified };
+        return {
+          etag: p.etag,
+          size: p.contentLength,
+          contentType: p.contentType ?? "application/octet-stream",
+          metadata: p.metadata ?? {},
+          lastModified: p.lastModified,
+        };
       } catch (err) {
         if (err.statusCode === 404) return null;
         throw err;
@@ -365,10 +374,11 @@ export function createMemoryStore() {
     return `${iso.slice(0, -1)}${rem}Z`;
   };
 
-  const makeVersion = (data, metadata = {}) => ({
+  const makeVersion = (data, metadata = {}, contentType = "application/octet-stream") => ({
     versionId: nextVersionId(),
     data: Buffer.from(data),
     etag: `"0x${(++seq).toString(16).toUpperCase()}"`,
+    contentType,
     metadata: { ...metadata },
     lastModified: new Date(),
     isCurrentVersion: true,
@@ -386,14 +396,14 @@ export function createMemoryStore() {
     return null;
   };
 
-  const appendVersion = (name, data, metadata = {}) => {
+  const appendVersion = (name, data, metadata = {}, contentType = "application/octet-stream") => {
     let rec = records.get(name);
     if (!rec) {
       rec = { versions: [] };
       records.set(name, rec);
     }
     for (const v of rec.versions) v.isCurrentVersion = false;
-    const next = makeVersion(data, metadata);
+    const next = makeVersion(data, metadata, contentType);
     rec.versions.push(next);
     return next;
   };
@@ -409,6 +419,7 @@ export function createMemoryStore() {
         length: b.data.length,
         stream: Readable.from([Buffer.from(b.data)]),
         etag: b.etag,
+        contentType: b.contentType,
         metadata: { ...b.metadata },
         lastModified: b.lastModified,
       };
@@ -419,21 +430,27 @@ export function createMemoryStore() {
     async getProperties(name) {
       const b = currentVersion(name);
       if (!b) return null;
-      return { etag: b.etag, size: b.data.length, metadata: { ...b.metadata }, lastModified: b.lastModified };
+      return {
+        etag: b.etag,
+        size: b.data.length,
+        contentType: b.contentType,
+        metadata: { ...b.metadata },
+        lastModified: b.lastModified,
+      };
     },
-    async put(name, data, { ifNotExists = false, ifMatch, metadata } = {}) {
+    async put(name, data, { ifNotExists = false, ifMatch, contentType = "application/octet-stream", metadata } = {}) {
       const current = currentVersion(name);
       if (ifNotExists && current) return false;
       if (ifMatch && (!current || (ifMatch !== "*" && current.etag !== ifMatch))) {
         throw new PreconditionFailedError();
       }
-      return appendVersion(name, data, metadata).etag;
+      return appendVersion(name, data, metadata, contentType).etag;
     },
     async setMetadata(name, metadata, { ifMatch } = {}) {
       const current = currentVersion(name);
       if (!current) return null;
       if (ifMatch && ifMatch !== "*" && current.etag !== ifMatch) throw new PreconditionFailedError();
-      return appendVersion(name, current.data, metadata).etag;
+      return appendVersion(name, current.data, metadata, current.contentType).etag;
     },
     async delete(name) {
       const current = currentVersion(name);

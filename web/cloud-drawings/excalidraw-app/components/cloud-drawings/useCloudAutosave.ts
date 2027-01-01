@@ -16,6 +16,7 @@ import {
   deleteCloudDrawing,
   deleteWorkspace,
   duplicateCloudDrawing,
+  fetchDrawingThumbnail,
   getCloudDrawing,
   getCurrentUser,
   hashScenePayload,
@@ -34,6 +35,7 @@ import {
   saveActiveCloudDrawing,
   savePendingKeepalive,
   updateCloudDrawing,
+  uploadDrawingThumbnail,
   WORKSPACES_REVISION_STORAGE_KEY,
 } from "../../data/cloudDrawings";
 
@@ -60,7 +62,10 @@ import {
   flushCloudLibraryNow,
   hasPendingLibraryChanges,
 } from "./cloudLibraryAdapter";
+import { ThumbnailCache, ThumbnailUploadScheduler } from "./thumbnailCache";
+import { generateThumbnailBlob } from "./thumbnailGenerator";
 
+import type { ThumbnailSnapshot } from "./thumbnailGenerator";
 import type {
   ActiveCloudDrawing,
   CloudDrawingInfo,
@@ -119,6 +124,72 @@ export const useCloudAutosave = ({
     etag: string;
     signature: string | null;
   } | null>(null);
+  const thumbnailCacheRef = useRef<ThumbnailCache | null>(null);
+  if (!thumbnailCacheRef.current) {
+    thumbnailCacheRef.current = new ThumbnailCache({
+      fetcher: fetchDrawingThumbnail,
+    });
+  }
+  const thumbnailSchedulerRef =
+    useRef<ThumbnailUploadScheduler<ThumbnailSnapshot> | null>(null);
+  if (!thumbnailSchedulerRef.current) {
+    thumbnailSchedulerRef.current =
+      new ThumbnailUploadScheduler<ThumbnailSnapshot>({
+        generate: generateThumbnailBlob,
+        upload: uploadDrawingThumbnail,
+        onUploaded: (drawingId, drawingEtag, blob, thumbEtag) => {
+          thumbnailCacheRef.current?.seed(
+            drawingId,
+            drawingEtag,
+            blob,
+            thumbEtag,
+          );
+        },
+      });
+  }
+
+  useEffect(() => {
+    const cache = thumbnailCacheRef.current;
+    const scheduler = thumbnailSchedulerRef.current;
+    return () => {
+      scheduler?.cancelAll();
+      cache?.clear();
+    };
+  }, []);
+
+  const invalidateThumbnail = useCallback((id: string) => {
+    thumbnailSchedulerRef.current?.cancel(id);
+    thumbnailCacheRef.current?.invalidate(id);
+  }, []);
+
+  const scheduleThumbnail = useCallback(
+    (
+      drawingId: string,
+      drawingEtag: string,
+      snapshot: ThumbnailSnapshot,
+      immediate: boolean,
+    ) => {
+      if (!hasVisibleElements(snapshot.elements)) {
+        return;
+      }
+      thumbnailSchedulerRef.current?.schedule(
+        {
+          drawingId,
+          drawingEtag,
+          snapshot: {
+            elements: [...snapshot.elements],
+            appState: {
+              viewBackgroundColor: snapshot.appState.viewBackgroundColor,
+              theme: snapshot.appState.theme,
+            },
+            files: { ...snapshot.files },
+          },
+        },
+        { immediate },
+      );
+    },
+    [],
+  );
 
   const setActive = useCallback(
     (next: ActiveCloudDrawing | null, persist = true) => {
@@ -360,6 +431,18 @@ export const useCloudAutosave = ({
             });
             setSaveState({ kind: "saved", at: Date.now() });
           }
+          if (
+            !opts.keepalive &&
+            !signingOutRef.current &&
+            (typeof document === "undefined" || !document.hidden)
+          ) {
+            scheduleThumbnail(
+              linked.id,
+              info.etag,
+              { elements, appState, files },
+              false,
+            );
+          }
         } catch (error) {
           if (error instanceof CloudDrawingsError) {
             // Clear only on a confirmed server response (412/404/etc.) for
@@ -380,6 +463,7 @@ export const useCloudAutosave = ({
             blockedRef.current = true;
             setSaveState({ kind: "conflict", message: error.message });
           } else if (error instanceof CloudDrawingsError && error.isNotFound) {
+            invalidateThumbnail(linked.id);
             detach(
               `"${linked.name}" was deleted from My drawings, so the canvas is no longer saved to it.`,
             );
@@ -411,7 +495,15 @@ export const useCloudAutosave = ({
       savingRef.current = run;
       return run;
     },
-    [adoptOtherTabSave, currentScene, detach, setActive, setSaveState],
+    [
+      adoptOtherTabSave,
+      currentScene,
+      detach,
+      invalidateThumbnail,
+      scheduleThumbnail,
+      setActive,
+      setSaveState,
+    ],
   );
 
   /**
@@ -1035,6 +1127,7 @@ export const useCloudAutosave = ({
       etag: info.etag,
       workspaceId: info.workspaceId ?? null,
     });
+    scheduleThumbnail(info.id, info.etag, { elements, appState, files }, true);
     excalidrawAPI.setToast({
       message: `Saved to My drawings as "${info.name}". Changes are now saved automatically.`,
       duration: 5000,
@@ -1114,9 +1207,15 @@ export const useCloudAutosave = ({
     ws: Workspace,
     mode?: "delete" | "unassign",
   ) => {
+    if (mode === "delete") {
+      thumbnailSchedulerRef.current?.cancelAll();
+    }
     try {
       await deleteWorkspace(ws.id, mode);
     } finally {
+      if (mode === "delete") {
+        thumbnailCacheRef.current?.clear();
+      }
       await refreshWorkspaces().catch(() => undefined);
     }
     const linked = activeRef.current;
@@ -1232,6 +1331,7 @@ export const useCloudAutosave = ({
   };
 
   const remove = async (info: CloudDrawingInfo) => {
+    invalidateThumbnail(info.id);
     await deleteCloudDrawing(info.id);
     if (activeRef.current?.id === info.id) {
       detach();
@@ -1244,7 +1344,14 @@ export const useCloudAutosave = ({
   ): Promise<CloudDrawingInfo | null> => {
     const linked = activeRef.current;
     if (linked?.id !== drawing.id) {
-      return restoreDrawingVersion(drawing.id, versionId, drawing.etag);
+      thumbnailSchedulerRef.current?.cancel(drawing.id);
+      const restored = await restoreDrawingVersion(
+        drawing.id,
+        versionId,
+        drawing.etag,
+      );
+      thumbnailCacheRef.current?.invalidate(drawing.id);
+      return restored;
     }
     if (isCollaborating) {
       throw new Error(
@@ -1275,8 +1382,10 @@ export const useCloudAutosave = ({
     let updated: CloudDrawingInfo | null = null;
     let restoredOnServer = false;
     const hold = (async () => {
+      thumbnailSchedulerRef.current?.cancel(drawing.id);
       updated = await restoreDrawingVersion(drawing.id, versionId, ifMatch);
       restoredOnServer = true;
+      thumbnailCacheRef.current?.invalidate(drawing.id);
       resaveRef.current = false;
       resaveKeepaliveRef.current = false;
       clearPendingKeepaliveIf(drawing.id);
@@ -1308,6 +1417,19 @@ export const useCloudAutosave = ({
       } finally {
         suppressRef.current = false;
       }
+      scheduleThumbnail(
+        updated.id,
+        updated.etag,
+        {
+          elements: data.elements,
+          appState: {
+            viewBackgroundColor: data.appState.viewBackgroundColor,
+            theme: excalidrawAPI.getAppState().theme,
+          },
+          files: data.files,
+        },
+        true,
+      );
       excalidrawAPI.scrollToContent(undefined, { fitToContent: true });
       lastSavedRef.current = {
         id: updated.id,
@@ -1410,6 +1532,19 @@ export const useCloudAutosave = ({
     } finally {
       suppressRef.current = false;
     }
+    scheduleThumbnail(
+      created.id,
+      created.etag,
+      {
+        elements: data.elements,
+        appState: {
+          viewBackgroundColor: data.appState.viewBackgroundColor,
+          theme: excalidrawAPI.getAppState().theme,
+        },
+        files: data.files,
+      },
+      true,
+    );
     excalidrawAPI.scrollToContent(undefined, { fitToContent: true });
     excalidrawAPI.setToast({
       message: `Opened snapshot as "${created.name}".`,
@@ -1455,6 +1590,7 @@ export const useCloudAutosave = ({
       if (!(await confirmLeavingCanvas("signout"))) {
         return;
       }
+      thumbnailSchedulerRef.current?.cancelAll();
       if (hasPendingLibraryChanges()) {
         for (let i = 0; i < 4 && hasPendingLibraryChanges(); i++) {
           const ok = await flushCloudLibraryNow();
@@ -1488,6 +1624,8 @@ export const useCloudAutosave = ({
         localStorage.removeItem("excalidraw-state");
       } catch {}
       await clearLocalLibraryOnSignOut(excalidrawAPI);
+      thumbnailSchedulerRef.current?.cancelAll();
+      thumbnailCacheRef.current?.clear();
       navigating = true;
       window.location.assign(LOGOUT_URL);
     } catch (error) {
@@ -1542,9 +1680,12 @@ export const useCloudAutosave = ({
     detach: () => detach(),
     retry: () => {
       blockedRef.current = false;
+      thumbnailSchedulerRef.current?.resetSignedOut();
       return saveNow();
     },
     resolveConflict,
     signOut,
+    thumbnailCache: thumbnailCacheRef.current,
+    invalidateThumbnail,
   };
 };

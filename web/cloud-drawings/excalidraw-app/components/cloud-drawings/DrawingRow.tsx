@@ -3,7 +3,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { PERSONAL, PERSONAL_VALUE } from "./cloudDrawingsAtoms";
 import { formatSize, formatWhen, toWorkspaceId } from "./cloudDrawingsHelpers";
+import { DrawingThumbnail } from "./DrawingThumbnail";
 
+import type { ThumbnailCache } from "./thumbnailCache";
 import type {
   ActiveCloudDrawing,
   CloudDrawingInfo,
@@ -18,6 +20,9 @@ export const DrawingRow = ({
   busy,
   selected,
   targets,
+  viewMode,
+  thumbnailCache,
+  scrollRoot,
   isDeletingWorkspace,
   onToggleSelected,
   onOpen,
@@ -35,6 +40,9 @@ export const DrawingRow = ({
   busy: boolean;
   selected: Set<string>;
   targets: Workspace[];
+  viewMode: "list" | "grid";
+  thumbnailCache: ThumbnailCache;
+  scrollRoot: HTMLElement | null;
   isDeletingWorkspace: boolean;
   onToggleSelected: (id: string) => void;
   onOpen: (drawing: CloudDrawingInfo) => void;
@@ -88,12 +96,22 @@ export const DrawingRow = ({
   };
 
   const isSelected = selected.has(drawing.id);
+  const thumbnail = (
+    <DrawingThumbnail
+      drawingId={drawing.id}
+      drawingEtag={drawing.etag}
+      cache={thumbnailCache}
+      scrollRoot={scrollRoot}
+      variant={viewMode}
+    />
+  );
 
   return (
     <div
       className={clsx("CloudDrawingsDialog__item", {
         "CloudDrawingsDialog__item--active": drawing.id === active?.id,
         "CloudDrawingsDialog__item--selected": isSelected,
+        "CloudDrawingsDialog__item--grid": viewMode === "grid",
       })}
       data-testid="cloud-drawing-item"
       data-drawing-id={drawing.id}
@@ -120,6 +138,7 @@ export const DrawingRow = ({
       />
       {isEditing ? (
         <div className="CloudDrawingsDialog__item-edit">
+          {thumbnail}
           <input
             ref={inputRef}
             type="text"
@@ -153,10 +172,15 @@ export const DrawingRow = ({
           title={`Open "${drawing.name}"`}
           onClick={() => onOpen(drawing)}
         >
-          <span className="CloudDrawingsDialog__item-name">{drawing.name}</span>
-          <span className="CloudDrawingsDialog__item-meta">
-            {drawing.id === active?.id ? "Open now · " : ""}
-            {formatWhen(drawing.updatedAt)} · {formatSize(drawing.size)}
+          {thumbnail}
+          <span className="CloudDrawingsDialog__item-text">
+            <span className="CloudDrawingsDialog__item-name">
+              {drawing.name}
+            </span>
+            <span className="CloudDrawingsDialog__item-meta">
+              {drawing.id === active?.id ? "Open now · " : ""}
+              {formatWhen(drawing.updatedAt)} · {formatSize(drawing.size)}
+            </span>
           </span>
         </button>
       )}

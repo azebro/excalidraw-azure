@@ -1255,7 +1255,12 @@ async function withServer(fn, { store, ...config } = {}) {
       const res = await fetch(`${b}${path}`, {
         method,
         headers: user ? as(user, headers) : headers,
-        body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+        body:
+          body === undefined
+            ? undefined
+            : typeof body === "string" || body instanceof Uint8Array
+              ? body
+              : JSON.stringify(body),
       });
       const text = await res.text();
       let data = null;
@@ -1266,7 +1271,8 @@ async function withServer(fn, { store, ...config } = {}) {
       }
       return { status: res.status, body: data, headers: res.headers };
     };
-    await fn(call);
+    const rawFetch = (path, init = {}) => fetch(`${b}${path}`, init);
+    await fn(call, rawFetch);
   } finally {
     await s.close();
   }
@@ -1739,4 +1745,340 @@ test("collab: follow / unfollow notifications", async () => {
   await unfollow;
 
   a.socket.disconnect();
+});
+
+// --- per-user drawing thumbnails --------------------------------------------
+
+const makePng = (width = 16, height = 10, extra = 0) => {
+  const buf = Buffer.alloc(33 + extra);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write("IHDR", 12, "ascii");
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  buf[24] = 8; // bit depth
+  buf[25] = 6; // RGBA
+  return buf;
+};
+
+const makeWebp = (chunk = "VP8 ", width = 32, height = 20, overrideRiffSize) => {
+  const buf = Buffer.alloc(30);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(overrideRiffSize ?? buf.length - 8, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write(chunk, 12, "ascii");
+  if (chunk === "VP8L") {
+    buf.writeUInt32LE(5, 16); // chunkSize
+    buf[20] = 0x2f; // lossless signature
+    const w = Math.max(0, width - 1) & 0x3fff;
+    const h = Math.max(0, height - 1) & 0x3fff;
+    buf.writeUInt32LE((w | (h << 14)) >>> 0, 21);
+  } else if (chunk === "VP8X") {
+    buf.writeUInt32LE(10, 16); // chunkSize
+    buf.writeUIntLE(Math.max(0, width - 1), 24, 3);
+    buf.writeUIntLE(Math.max(0, height - 1), 27, 3);
+  } else {
+    // Lossy VP8 keyframe
+    buf.writeUInt32LE(10, 16); // chunkSize
+    buf[20] = 0x00; // keyframe flag (bit 0 = 0)
+    buf[23] = 0x9d;
+    buf[24] = 0x01;
+    buf[25] = 0x2a;
+    buf.writeUInt16LE(width & 0x3fff, 26);
+    buf.writeUInt16LE(height & 0x3fff, 28);
+  }
+  return buf;
+};
+
+test("thumbnails: PNG/WebP upload, security headers, ETag/304, isolation, and exclusion", async () => {
+  await withServer(async (call, rawFetch) => {
+    const d = (await newDrawing(call, ALICE, "Diagram")).body;
+    const png = makePng(32, 20);
+    const webp = makeWebp("VP8L", 32, 20);
+
+    // Missing thumbnail -> 404 (with or without If-None-Match).
+    assert.equal((await call(ALICE, "GET", `/me/drawings/${d.id}/thumbnail`)).status, 404);
+    assert.equal(
+      (await call(ALICE, "GET", `/me/drawings/${d.id}/thumbnail`, undefined, { "if-none-match": '"0x1"' })).status,
+      404,
+    );
+
+    // PUT PNG (with octet-stream content type and trailing slash).
+    const putPng = await rawFetch(`/me/drawings/${d.id}/thumbnail/`, {
+      method: "PUT",
+      headers: as(ALICE, { "content-type": "application/octet-stream" }),
+      body: png,
+    });
+    assert.equal(putPng.status, 200);
+    const pngMeta = await putPng.json();
+    assert.equal(pngMeta.contentType, "image/png");
+    assert.equal(pngMeta.size, png.length);
+    assert.ok(pngMeta.etag);
+    assert.equal(putPng.headers.get("etag"), pngMeta.etag);
+
+    // GET PNG checks exact bytes + security headers.
+    const getPng = await rawFetch(`/me/drawings/${d.id}/thumbnail`, { headers: as(ALICE) });
+    assert.equal(getPng.status, 200);
+    assert.equal(getPng.headers.get("content-type"), "image/png");
+    assert.equal(getPng.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(getPng.headers.get("cache-control"), "private, max-age=300");
+    assert.equal(getPng.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    assert.equal(getPng.headers.get("etag"), pngMeta.etag);
+    assert.deepEqual(Buffer.from(await getPng.arrayBuffer()), png);
+
+    // Conditional 304 checks: exact, weak, comma list, *.
+    for (const inm of [pngMeta.etag, `W/${pngMeta.etag}`, `"other", ${pngMeta.etag}`, "*"]) {
+      const r304 = await rawFetch(`/me/drawings/${d.id}/thumbnail`, {
+        headers: as(ALICE, { "if-none-match": inm }),
+      });
+      assert.equal(r304.status, 304, `expected 304 for If-None-Match: ${inm}`);
+      assert.equal((await r304.arrayBuffer()).byteLength, 0);
+      assert.equal(r304.headers.get("etag"), pngMeta.etag);
+      assert.equal(r304.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(r304.headers.get("cache-control"), "private, max-age=300");
+      assert.equal(r304.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    }
+    // Non-matching or blank If-None-Match -> 200.
+    for (const inm of ['"0xNOPE"', "   ", " , "]) {
+      const r200 = await rawFetch(`/me/drawings/${d.id}/thumbnail`, {
+        headers: as(ALICE, { "if-none-match": inm }),
+      });
+      assert.equal(r200.status, 200, `expected 200 for If-None-Match: ${JSON.stringify(inm)}`);
+    }
+
+    // Replace with WebP (VP8L, mixed-case Content-Type with parameter). Also verify VP8 and VP8X.
+    const putWebp = await rawFetch(`/me/drawings/${d.id}/thumbnail`, {
+      method: "PUT",
+      headers: as(ALICE, { "content-type": "Image/WebP; charset=binary" }),
+      body: webp,
+    });
+    assert.equal(putWebp.status, 200);
+    assert.equal((await putWebp.json()).contentType, "image/webp");
+    const getWebp = await rawFetch(`/me/drawings/${d.id}/thumbnail`, { headers: as(ALICE) });
+    assert.equal(getWebp.status, 200);
+    assert.equal(getWebp.headers.get("content-type"), "image/webp");
+    assert.deepEqual(Buffer.from(await getWebp.arrayBuffer()), webp);
+    for (const chunk of ["VP8 ", "VP8X"]) {
+      const ok = await rawFetch(`/me/drawings/${d.id}/thumbnail`, {
+        method: "PUT",
+        headers: as(ALICE, { "content-type": "image/webp" }),
+        body: makeWebp(chunk, 48, 32),
+      });
+      assert.equal(ok.status, 200, `expected 200 for WebP ${chunk}`);
+    }
+
+    // Cross-user isolation & unauthenticated rejection.
+    assert.equal((await call(BOB, "GET", `/me/drawings/${d.id}/thumbnail`)).status, 404);
+    const bobPut = await rawFetch(`/me/drawings/${d.id}/thumbnail`, {
+      method: "PUT",
+      headers: as(BOB, { "content-type": "image/png" }),
+      body: png,
+    });
+    assert.equal(bobPut.status, 404);
+    assert.equal((await call(null, "GET", `/me/drawings/${d.id}/thumbnail`)).status, 401);
+
+    // Never leaks into /me/drawings or /me/trash.
+    const list = await drawingList(call, ALICE);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, d.id);
+    assert.equal("thumbnail" in list[0], false);
+    assert.deepEqual((await call(ALICE, "GET", "/me/trash")).body.drawings, []);
+  });
+});
+
+test("thumbnails: validation (magic bytes, dimensions, content-type mismatch, size limit, parent check, MIME downgrade)", async () => {
+  const store = createMemoryStore();
+  await withServer(
+    async (call) => {
+      const d = (await newDrawing(call, ALICE, "Validated")).body;
+
+      // Missing parent drawing -> 404.
+      assert.equal(
+        (await call(ALICE, "PUT", "/me/drawings/nonexistent/thumbnail", makePng(), { "content-type": "image/png" }))
+          .status,
+        404,
+      );
+
+      // Invalid Content-Type rejected before reading body or hitting parent existence.
+      assert.equal(
+        (await call(ALICE, "PUT", "/me/drawings/nonexistent/thumbnail", "<svg></svg>", { "content-type": "image/svg+xml" }))
+          .status,
+        400,
+      );
+
+      // Invalid magic bytes / truncated / bad dimensions / bogus RIFF size -> 400.
+      const badPngIhdr = makePng(10, 10);
+      badPngIhdr.writeUInt32BE(12, 8);
+      const badVp8Sig = makeWebp("VP8 ", 16, 16);
+      badVp8Sig[23] = 0x00;
+      const badVp8Inter = makeWebp("VP8 ", 16, 16);
+      badVp8Inter[20] = 0x01; // non-keyframe
+      const badVp8lSig = makeWebp("VP8L", 16, 16);
+      badVp8lSig[20] = 0x00;
+      const invalidPayloads = [
+        Buffer.alloc(0),
+        Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
+        Buffer.from("<html><body>hi</body></html>"),
+        Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]), // JPEG
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]), // truncated PNG
+        badPngIhdr,
+        makePng(0, 10),
+        makePng(10, 5000),
+        Buffer.from("RIFF\x0c\x00\x00\x00WEBPVP8 "), // truncated WebP (<20)
+        makeWebp("VP8 ", 32, 20, 9999), // RIFF size exceeds buffer length
+        makeWebp("VP8 ", 32, 20, 8), // RIFF size < 12
+        badVp8Sig,
+        badVp8Inter,
+        makeWebp("VP8 ", 0, 20),
+        makeWebp("VP8 ", 5000, 20),
+        badVp8lSig,
+        makeWebp("VP8L", 5000, 20),
+        makeWebp("VP8X", 5000, 20),
+        makeWebp("VP8X", 20, 5000),
+      ];
+      for (const payload of invalidPayloads) {
+        const res = await call(ALICE, "PUT", `/me/drawings/${d.id}/thumbnail`, payload, {
+          "content-type": "application/octet-stream",
+        });
+        assert.equal(res.status, 400, `expected 400 for payload length ${payload.length}`);
+      }
+
+      // Declared Content-Type mismatch -> 400.
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${d.id}/thumbnail`, makeWebp(), { "content-type": "image/png" }))
+          .status,
+        400,
+      );
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${d.id}/thumbnail`, makePng(), { "content-type": "image/webp" }))
+          .status,
+        400,
+      );
+
+      // Oversized payload (> 256 KiB default, tested with 512 byte limit) -> 413.
+      const tooBig = makePng(16, 16, 600);
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${d.id}/thumbnail`, tooBig, { "content-type": "image/png" }))
+          .status,
+        413,
+      );
+
+      // Defense-in-depth GET MIME allowlist downgrade (never serve image/svg+xml).
+      await store.put(`users/${ALICE}/thumbnails/${d.id}`, Buffer.from("<svg/>"), {
+        contentType: "image/svg+xml",
+      });
+      const downgraded = await call(ALICE, "GET", `/me/drawings/${d.id}/thumbnail`);
+      assert.equal(downgraded.status, 200);
+      assert.equal(downgraded.headers.get("content-type"), "application/octet-stream");
+      assert.equal(downgraded.headers.get("x-content-type-options"), "nosniff");
+    },
+    { store, thumbnailLimitBytes: 512 },
+  );
+});
+
+test("thumbnails: duplicate copies, restore clears stale, delete and workspace delete clean up (best-effort)", async () => {
+  const inner = createMemoryStore();
+  let failThumbDelete = false;
+  let failThumbRead = false;
+  const store = {
+    ...inner,
+    async delete(name) {
+      if (failThumbDelete && name.includes("/thumbnails/")) throw new Error("thumb delete boom");
+      return inner.delete(name);
+    },
+    async openRead(name) {
+      if (failThumbRead && name.includes("/thumbnails/")) throw new Error("thumb read boom");
+      return inner.openRead(name);
+    },
+  };
+  await withServer(
+    async (call, rawFetch) => {
+      const png = makePng(24, 16);
+      const d1 = (await newDrawing(call, ALICE, "Orig")).body;
+      const d2 = (await call(ALICE, "PUT", `/me/drawings/${d1.id}`, scene(2), { "if-match": d1.etag })).body;
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${d1.id}/thumbnail`, png, { "content-type": "image/png" })).status,
+        200,
+      );
+
+      // Duplicate copies thumbnail.
+      const dup = await call(ALICE, "POST", `/me/drawings/${d1.id}/duplicate`);
+      assert.equal(dup.status, 201);
+      const dupThumb = await rawFetch(`/me/drawings/${dup.body.id}/thumbnail`, { headers: as(ALICE) });
+      assert.equal(dupThumb.status, 200);
+      assert.equal(dupThumb.headers.get("content-type"), "image/png");
+      assert.deepEqual(Buffer.from(await dupThumb.arrayBuffer()), png);
+
+      // Fault-injected thumbnail copy error does NOT fail duplicate.
+      failThumbRead = true;
+      const dupFault = await call(ALICE, "POST", `/me/drawings/${d1.id}/duplicate`);
+      failThumbRead = false;
+      assert.equal(dupFault.status, 201);
+      assert.equal((await call(ALICE, "GET", `/me/drawings/${dupFault.body.id}/thumbnail`)).status, 404);
+
+      // Version restore removes stale thumbnail.
+      const versions = (await call(ALICE, "GET", `/me/drawings/${d1.id}/versions`)).body.versions;
+      const oldest = versions[versions.length - 1];
+      const restored = await call(
+        ALICE,
+        "POST",
+        `/me/drawings/${d1.id}/versions/${encodeURIComponent(oldest.versionId)}/restore`,
+        undefined,
+        { "if-match": d2.etag },
+      );
+      assert.equal(restored.status, 200);
+      assert.equal((await call(ALICE, "GET", `/me/drawings/${d1.id}/thumbnail`)).status, 404);
+
+      // Delete drawing cleans up its thumbnail; fault-injected delete error does not fail delete.
+      assert.equal((await call(ALICE, "DELETE", `/me/drawings/${dup.body.id}`)).status, 204);
+      assert.equal((await call(ALICE, "GET", `/me/drawings/${dup.body.id}/thumbnail`)).status, 404);
+
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${d1.id}/thumbnail`, png, { "content-type": "image/png" })).status,
+        200,
+      );
+      failThumbDelete = true;
+      assert.equal((await call(ALICE, "DELETE", `/me/drawings/${d1.id}`)).status, 204);
+      failThumbDelete = false;
+
+      // Workspace delete with drawings=delete cleans up member thumbnails.
+      const ws = (await call(ALICE, "POST", "/me/workspaces", { name: "WithThumbs" })).body;
+      const wd = (await newDrawing(call, ALICE, "Member", ws.id)).body;
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${wd.id}/thumbnail`, png, { "content-type": "image/png" })).status,
+        200,
+      );
+      assert.equal((await call(ALICE, "DELETE", `/me/workspaces/${ws.id}?drawings=delete`)).status, 204);
+      assert.equal((await call(ALICE, "GET", `/me/drawings/${wd.id}/thumbnail`)).status, 404);
+
+      // Fault-injected thumbnail delete error during workspace deletion does NOT fail deletion.
+      const ws2 = (await call(ALICE, "POST", "/me/workspaces", { name: "FaultWs" })).body;
+      const wd2 = (await newDrawing(call, ALICE, "Member2", ws2.id)).body;
+      assert.equal(
+        (await call(ALICE, "PUT", `/me/drawings/${wd2.id}/thumbnail`, png, { "content-type": "image/png" })).status,
+        200,
+      );
+      failThumbDelete = true;
+      assert.equal((await call(ALICE, "DELETE", `/me/workspaces/${ws2.id}?drawings=delete`)).status, 204);
+      failThumbDelete = false;
+    },
+    { store },
+  );
+
+  // UploadBudget enforcement (503 Retry-After: 2) on PUT /thumbnail.
+  const budgetStore = createMemoryStore();
+  await budgetStore.put(`users/${ALICE}/drawings/budget-doc`, Buffer.from(scene(1)), {
+    contentType: "application/json",
+    metadata: { name: "BudgetDoc" },
+  });
+  await withServer(
+    async (call) => {
+      const r = await call(ALICE, "PUT", "/me/drawings/budget-doc/thumbnail", makePng(16, 16, 60), {
+        "content-type": "image/png",
+      });
+      assert.equal(r.status, 503);
+      assert.equal(r.headers.get("retry-after"), "2");
+    },
+    { store: budgetStore, uploadBudgetBytes: 80, thumbnailLimitBytes: 512 },
+  );
 });

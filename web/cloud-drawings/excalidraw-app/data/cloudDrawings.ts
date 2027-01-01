@@ -14,6 +14,7 @@ const MOVE_BATCH = 50;
 
 /** Matches backend defaults for client-side import validation. */
 export const MAX_DRAWING_BYTES = 32 * 1024 * 1024;
+export const THUMBNAIL_MAX_BYTES = 256 * 1024;
 export const MAX_WORKSPACES = 50;
 export const MAX_DRAWING_NAME_LENGTH = 120;
 
@@ -53,6 +54,19 @@ export type CloudDrawingInfo = {
   /** null = the virtual "Personal" group. Only list/create return it. */
   workspaceId?: string | null;
 };
+
+export type DrawingThumbnailInfo = {
+  id: string;
+  contentType: string;
+  size: number;
+  etag: string;
+  updatedAt: string;
+};
+
+export type ThumbnailFetchResult =
+  | { status: 200; blob: Blob; etag: string }
+  | { status: 304; etag: string }
+  | { status: 404 };
 
 export type DrawingVersionInfo = {
   versionId: string;
@@ -370,6 +384,86 @@ export const duplicateCloudDrawing = async (
 
 export const deleteCloudDrawing = async (id: string): Promise<void> => {
   await request(`/drawings/${encodeURIComponent(id)}`, { method: "DELETE" });
+};
+
+export const uploadDrawingThumbnail = async (
+  id: string,
+  blob: Blob,
+  signal?: AbortSignal,
+): Promise<DrawingThumbnailInfo> => {
+  const res = await request(`/drawings/${encodeURIComponent(id)}/thumbnail`, {
+    method: "PUT",
+    headers: { "Content-Type": blob.type || "application/octet-stream" },
+    body: blob,
+    signal,
+  });
+  return res.json();
+};
+
+export const fetchDrawingThumbnail = async (
+  id: string,
+  opts?: { ifNoneMatch?: string; signal?: AbortSignal },
+): Promise<ThumbnailFetchResult> => {
+  let res: Response;
+  try {
+    res = await fetch(`${API}/drawings/${encodeURIComponent(id)}/thumbnail`, {
+      credentials: "same-origin",
+      // Use "no-store" with a manual If-None-Match so browsers always deliver
+      // deterministic 304 responses to JS instead of synthesizing 200 from the
+      // HTTP cache. When omitted, "no-cache" still revalidates with the server.
+      cache: opts?.ifNoneMatch ? "no-store" : "no-cache",
+      redirect: "manual",
+      headers: opts?.ifNoneMatch
+        ? { "If-None-Match": opts.ifNoneMatch }
+        : undefined,
+      signal: opts?.signal,
+    });
+  } catch (err) {
+    if (isAbortError(err, opts?.signal)) {
+      throw err;
+    }
+    throw navigator.onLine
+      ? new CloudDrawingsError("Could not reach the server.", 0)
+      : new CloudDrawingsError("You are offline.", -1);
+  }
+  if (res.type === "opaqueredirect" || res.status === 401) {
+    throw new CloudDrawingsError(
+      "Your sign-in has expired. Reload the page to sign in again.",
+      401,
+    );
+  }
+  if (res.status === 404) {
+    return { status: 404 };
+  }
+  if (res.status === 304) {
+    return {
+      status: 304,
+      etag: res.headers.get("ETag") || opts?.ifNoneMatch || "",
+    };
+  }
+  if (!res.ok) {
+    let message = res.statusText || `HTTP ${res.status}`;
+    try {
+      message = (await res.json()).error || message;
+    } catch {}
+    throw new CloudDrawingsError(message, res.status);
+  }
+  let blob: Blob;
+  try {
+    blob = await res.blob();
+  } catch (err) {
+    if (isAbortError(err, opts?.signal)) {
+      throw err;
+    }
+    throw navigator.onLine
+      ? new CloudDrawingsError("Could not read thumbnail.", 0)
+      : new CloudDrawingsError("You are offline.", -1);
+  }
+  return {
+    status: 200,
+    blob,
+    etag: res.headers.get("ETag") || "",
+  };
 };
 
 export const listDrawingVersions = async (

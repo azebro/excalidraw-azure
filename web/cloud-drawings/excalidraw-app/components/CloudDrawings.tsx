@@ -78,6 +78,8 @@ export const CloudDrawings = ({
           onRetry={cloud.retry}
           onResolveConflict={cloud.resolveConflict}
           onSignOut={cloud.signOut}
+          thumbnailCache={cloud.thumbnailCache}
+          onInvalidateThumbnail={cloud.invalidateThumbnail}
         />
       )}
       {cloud.pendingFileDrop && (

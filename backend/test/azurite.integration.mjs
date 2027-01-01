@@ -182,6 +182,49 @@ try {
   assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
   const trashIds = (await call("GET", "/me/trash")).body.drawings.map((x) => x.id);
   assert.ok(!trashIds.includes("library.json"), "library.json must never appear in /me/trash");
+
+  // Per-drawing raster thumbnails: 404 -> PUT PNG -> GET + headers -> 304 -> duplicate copies -> delete cleans up.
+  const thumbPng = Buffer.alloc(41);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(thumbPng, 0);
+  thumbPng.writeUInt32BE(13, 8);
+  thumbPng.write("IHDR", 12, "ascii");
+  thumbPng.writeUInt32BE(32, 16);
+  thumbPng.writeUInt32BE(20, 20);
+  const td = await (
+    await fetch(`${base}/me/drawings?name=ThumbDoc`, { method: "POST", headers: who, body: sceneJson(42) })
+  ).json();
+  assert.equal((await fetch(`${base}/me/drawings/${td.id}/thumbnail`, { headers: who })).status, 404);
+  const putThumb = await fetch(`${base}/me/drawings/${td.id}/thumbnail`, {
+    method: "PUT",
+    headers: { ...who, "content-type": "image/png" },
+    body: thumbPng,
+  });
+  assert.equal(putThumb.status, 200);
+  const thumbMeta = await putThumb.json();
+  const getThumb = await fetch(`${base}/me/drawings/${td.id}/thumbnail`, { headers: who });
+  assert.equal(getThumb.status, 200);
+  assert.equal(getThumb.headers.get("content-type"), "image/png");
+  assert.equal(getThumb.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(getThumb.headers.get("cache-control"), "private, max-age=300");
+  assert.equal(getThumb.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+  assert.deepEqual(Buffer.from(await getThumb.arrayBuffer()), thumbPng);
+  const r304 = await fetch(`${base}/me/drawings/${td.id}/thumbnail`, {
+    headers: { ...who, "if-none-match": thumbMeta.etag },
+  });
+  assert.equal(r304.status, 304);
+  const dupThumbDoc = await (
+    await fetch(`${base}/me/drawings/${td.id}/duplicate`, { method: "POST", headers: who })
+  ).json();
+  const getDupThumb = await fetch(`${base}/me/drawings/${dupThumbDoc.id}/thumbnail`, { headers: who });
+  assert.equal(getDupThumb.status, 200);
+  assert.deepEqual(Buffer.from(await getDupThumb.arrayBuffer()), thumbPng);
+  assert.equal((await fetch(`${base}/me/drawings/${td.id}`, { method: "DELETE", headers: who })).status, 204);
+  assert.equal((await fetch(`${base}/me/drawings/${dupThumbDoc.id}`, { method: "DELETE", headers: who })).status, 204);
+  assert.equal((await fetch(`${base}/me/drawings/${td.id}/thumbnail`, { headers: who })).status, 404);
+  assert.equal((await fetch(`${base}/me/drawings/${dupThumbDoc.id}/thumbnail`, { headers: who })).status, 404);
+  assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
+  const finalTrash = (await call("GET", "/me/trash")).body.drawings.map((x) => x.id);
+  assert.ok(!finalTrash.some((id) => id.includes("thumbnail")), "thumbnails must never appear in /me/trash");
   console.log("azurite integration: OK");
 } finally {
   await app.close();
