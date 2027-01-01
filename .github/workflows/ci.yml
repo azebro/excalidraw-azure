@@ -117,10 +117,10 @@ jobs:
             const auth = appRes.find((r) => r.type === "Microsoft.App/containerApps/authConfigs");
             assert.ok(auth, "authConfigs resource missing");
             assert.equal(auth.properties.login.preserveUrlFragmentsForLogins, true, "preserveUrlFragmentsForLogins must stay true");
-            const reg = auth.properties.identityProviders.azureActiveDirectory.registration;
-            assert.ok(reg.clientId.includes("entraClientId") && !reg.clientId.includes("identityClientId"), "registration.clientId must reference entraClientId");
-            assert.ok(reg.openIdIssuer.includes("loginEndpoint"), "openIdIssuer must derive from environment().authentication.loginEndpoint");
-            assert.ok(reg.clientSecretSettingName.includes("authSecretName"), "clientSecretSettingName must reference authSecretName");
+            const aadRegistration = auth.properties.identityProviders.azureActiveDirectory.registration;
+            assert.ok(aadRegistration.clientId.includes("entraClientId") && !aadRegistration.clientId.includes("identityClientId"), "registration.clientId must reference entraClientId");
+            assert.ok(aadRegistration.openIdIssuer.includes("loginEndpoint"), "openIdIssuer must derive from environment().authentication.loginEndpoint");
+            assert.ok(aadRegistration.clientSecretSettingName.includes("authSecretName"), "clientSecretSettingName must reference authSecretName");
             console.log("Bicep structural assertions: OK");
           '
 
