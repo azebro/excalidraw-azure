@@ -35,6 +35,7 @@ export class HttpError extends Error {
 export const isValidId = (id) => typeof id === "string" && ID_RE.test(id);
 export const indexBlobName = (userId) => `users/${userId}/workspaces.json`;
 const drawingsPrefix = (userId) => `users/${userId}/drawings/`;
+const thumbnailBlobName = (userId, drawingId) => `users/${userId}/thumbnails/${drawingId}`;
 const nameKey = (name) => name.normalize("NFC").toLowerCase();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -222,7 +223,7 @@ export function createWorkspaceService(store) {
      * deleted too). "delete" first persists deleteMode, which freezes the
      * membership; a retry after a partial failure finishes the job.
      */
-    async delete(userId, workspaceId, mode) {
+    async delete(userId, workspaceId, mode, logger = console) {
       if (mode !== undefined && mode !== "delete" && mode !== "unassign") {
         throw new HttpError(400, 'drawings must be "delete" or "unassign"');
       }
@@ -250,6 +251,9 @@ export function createWorkspaceService(store) {
       if (plan.done) return;
       for (const id of plan.members) {
         await store.delete(`${drawingsPrefix(userId)}${id}`);
+        await store
+          .delete(thumbnailBlobName(userId, id))
+          .catch((err) => logger.warn(`[workspaces] could not delete thumbnail for ${id}: ${err?.message ?? err}`));
       }
       await updateIndex(userId, (index) => {
         index.workspaces = index.workspaces.filter((w) => w.id !== workspaceId);
@@ -327,7 +331,10 @@ export function createWorkspaceService(store) {
     deleteDrawing(userId, drawingId, logger = console) {
       return withUserLock(userId, async () => {
         if (!(await store.delete(`${drawingsPrefix(userId)}${drawingId}`))) return false;
-        // Best effort: a leftover assignment is ignored and pruned by later moves.
+        // Best effort: remove optional raster thumbnail and unassign.
+        await store
+          .delete(thumbnailBlobName(userId, drawingId))
+          .catch((err) => logger.warn(`[workspaces] could not delete thumbnail for ${drawingId}: ${err?.message ?? err}`));
         await casIndex(userId, (index) => {
           delete index.assignments[drawingId];
         }).catch((err) => logger.warn(`[workspaces] could not unassign deleted drawing: ${err?.message ?? err}`));

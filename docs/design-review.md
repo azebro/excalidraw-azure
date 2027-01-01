@@ -558,3 +558,52 @@ Code review (before pushing PR):
 | 16 | Low | E2E cleanup: no-op `evaluate`, assert IDB empty after sign-out, non-empty legacy `excalidraw-library` seed | ✅ Fixed in `e2e/drawings.mjs` |
 | 17 | Low | Additional unit test coverage | ✅ Added `name` in `libraryItemContentKey` test (backend 45/45, Azurite OK, Vitest 26/26) |
 | 18 | Low | `README.md` `How it works → My drawings` omitted version history & cloud shape libraries | ✅ Fixed |
+
+## Round 16 — Drawing thumbnails in My drawings (2027-01-01)
+
+Implemented GitHub Issue #9: added `GET`/`PUT /api/v2/me/drawings/<id>/thumbnail`
+backed by `users/<oid>/thumbnails/<id>` (optional PNG/WebP ≤256 KiB via
+`THUMBNAIL_LIMIT_BYTES`, magic-byte + dimension validation, `ETag` +
+`If-None-Match` → `304`, `nosniff`, sandbox CSP, best-effort copy on
+duplicate and cleanup on delete/workspace delete/version restore),
+preserved `contentType` across `blobStore.js`, added pure
+`thumbnailCache.ts` (shared ref-counted `BlobHandle`, LRU, `304` reuse,
+concurrency limit, `subscribe()`, `ThumbnailUploadScheduler` with
+`AbortSignal`), `thumbnailGenerator.ts`, `DrawingThumbnail.tsx` (shared
+`IntersectionObserver` strictly scoped to the dialog scroll container),
+List / Grid toggle in `CloudDrawingsDialog.tsx` + `DrawingRow.tsx`,
+unit/Azurite/Vitest/E2E coverage (scenarios 32–33), and left
+`web/cloud-drawings/app-integration.patch` untouched.
+
+Decision review (before implementation):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `exportToBlob` inherits `appState.exportEmbedScene` and `appState.exportScale` | ✅ Fixed: explicitly passes `exportEmbedScene: false` and `exportScale: 1` |
+| 2 | High | `ThumbnailCache` lacked change subscriptions and `seed()` raced with in-flight `load()` | ✅ Fixed: added `subscribe(drawingId, listener)`, per-`drawingId` generation counter, and in-flight abort in `seed()` |
+| 3 | High | `304 Not Modified` promotion had use-after-revoke & `refCount` ownership bug | ✅ Fixed: shared ref-counted `BlobHandle` retained by cache entries, UI, and conditional `304` fetches |
+| 4 | High | `fetchDrawingThumbnail` mixed `cache: "no-cache"` with manual `If-None-Match` | ✅ Fixed: uses `cache: opts?.ifNoneMatch ? "no-store" : "no-cache"` |
+| 5 | High | Unload/keepalive guard checked `!useKeepalive` instead of `!opts.keepalive`, and `signOut` could schedule a thumbnail | ✅ Fixed: gates on `!opts.keepalive && !signingOutRef.current && !document.hidden` and cancels/clears in `signOut()` |
+| 6 | High | Missing upload cancellation (`AbortSignal`) before destructive mutations (`restoreVersion`, `remove`, `removeWorkspace`) | ✅ Fixed: `AbortSignal` threaded through `ThumbnailUploadScheduler` -> `uploadDrawingThumbnail`; cancels before mutations and clears in `finally` |
+| 7 | High | `IntersectionObserver` `scrollRoot === null` race on tab switch & permanent latch on ETag change | ✅ Fixed: never observes/loads when `scrollRoot === null`; tracks live intersection and disconnects empty observers |
+| 8 | Medium | Magic-byte sniffing allowed truncated headers / decompression bombs; `store.exists` ran before `Content-Type` check | ✅ Fixed: validates `Content-Type` synchronously first; checks PNG 33-byte IHDR + `[1, 4096]` dims and WebP 20-byte RIFF size |
+| 9 | Medium | `matchesIfNoneMatch` empty-header edge case & defense-in-depth CSP header | ✅ Fixed: skips empty tokens / empty target; emits `Content-Security-Policy: default-src 'none'; sandbox` on 200 and 304 |
+| 10 | Medium | Permanent caching of `404` and unspecified transient error handling | ✅ Fixed: 60 s TTL on `"missing"` entries; transient errors never cached as `"missing"` |
+| 11 | Medium | Transparent `viewBackgroundColor` breaks dark-mode legibility | ✅ Fixed: maps `!rawBg \|\| rawBg === "transparent"` to `"#ffffff"` + bordered neutral thumbnail frame |
+| 12 | Medium | Grid layout wrapper, `<img>` native drag hijack, clickable preview, `TrashView` class collision, and mobile 375×812 overflow | ✅ Fixed: `.CloudDrawingsDialog__group-items--grid`, thumbnail inside `.CloudDrawingsDialog__item-open` with `draggable={false}`, scoped `--scroll` modifier, and mobile CSS rules |
+| 13 | Medium | Concurrency queue cancellation on unmount & React 18 StrictMode reusability | ✅ Fixed: drops cancelled queued tasks immediately; `clear()`/`cancelAll()` leave instances reusable |
+| 14 | Low | Main-thread yield before `exportToBlob` & narrow server-side TOCTOU orphan window | ✅ Fixed: macrotask yield on `immediate` schedules; TOCTOU note documented in `docs/architecture.md` |
+| 15 | Low | Test coverage gaps across backend, frontend unit, and E2E suites | ✅ Fixed across `server.test.js`, `azurite.integration.mjs`, `thumbnailCache.test.ts`, and `e2e/drawings.mjs` |
+
+Code review (before pushing PR):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `detectThumbnailMime` in `backend/src/api.js` validated PNG IHDR dimensions (`[1, 4096]`) but did not validate WebP bitstream headers or dimensions | ✅ Fixed: validates `chunkSize` + dimensions `[1, 4096]` for `VP8 ` (keyframe + `0x9d 0x01 0x2a`), `VP8L` (`0x2f` + 14-bit w/h), and `VP8X` (24-bit w/h), plus unit tests |
+| 2 | Medium | `DrawingThumbnail.tsx` microtask race could render a revoked `BlobHandle` URL if eviction/`seed()`/`clear()` ran before `.then()` executed | ✅ Fixed: `retainHandle()` and `setHeldHandle()` return `boolean`; `DrawingThumbnail` skips `setRenderState("ready")` if handle is revoked |
+| 3 | Medium | Post-cancel `immediate: true` schedule in `ThumbnailUploadScheduler` lost `immediate` while `state.running === true` and got throttled ~10 s | ✅ Fixed: tracks `pendingImmediate` and resets `lastStartedAt = 0` inside `cancel()`, with regression test |
+| 4 | Low | `signOut()` called `cancelAll()` after library flush rather than before; `resetSignedOut()` was never invoked | ✅ Fixed: calls `cancelAll()` right after `confirmLeavingCanvas("signout")` succeeds and `resetSignedOut()` inside `retry()` |
+| 5 | Low | Transient fetch errors mapped to `data-thumbnail-state="missing"` and dropped previously held handle | ✅ Fixed: keeps valid held handle on transient `"error"` and exposes `"error"` state while rendering placeholder |
+| 6 | Low | Grid-view checkbox lacked a backing surface over dark thumbnail corners | ✅ Fixed: added `--island-bg-color` backing and subtle shadow on `.CloudDrawingsDialog__item--grid .CloudDrawingsDialog__item-select` |
+| 7 | Low | Targeted test gaps (WebP dimension rejections, `UploadBudget` 503 on `PUT /thumbnail`, workspace thumbnail delete fault injection, `cancel()` + immediate, `resetSignedOut()`, scrolled-in `naturalWidth > 0`) | ✅ Fixed across `server.test.js`, `thumbnailCache.test.ts`, and `e2e/drawings.mjs` |
+| 8 | Low | `docs/architecture.md` described `cache: "no-store"` unconditionally instead of `"no-store"` with `If-None-Match` and `"no-cache"` on uncached fetches | ✅ Fixed |

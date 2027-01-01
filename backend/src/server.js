@@ -23,6 +23,8 @@ export function loadConfig(env = process.env) {
     drawingLimitBytes: Number(env.DRAWING_LIMIT_BYTES ?? 32 * MiB),
     // Per-user Excalidraw shape library (plain JSON).
     libraryLimitBytes: Number(env.LIBRARY_LIMIT_BYTES ?? 10 * MiB),
+    // Optional per-drawing raster thumbnail (PNG or WebP).
+    thumbnailLimitBytes: Number(env.THUMBNAIL_LIMIT_BYTES ?? 256 * 1024),
     // Total request bytes buffered at once across all uploads.
     uploadBudgetBytes: Number(env.UPLOAD_BUDGET_BYTES ?? 64 * MiB),
     wsMaxMessageBytes: Number(env.WS_MAX_MESSAGE_BYTES ?? 5 * MiB),
@@ -71,6 +73,7 @@ export async function startServer(config, { store: injectedStore, logger = conso
       file: config.fileLimitBytes,
       drawing: config.drawingLimitBytes,
       library: config.libraryLimitBytes,
+      thumbnail: config.thumbnailLimitBytes,
     },
     budget: new UploadBudget(config.uploadBudgetBytes),
     logger,

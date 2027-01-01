@@ -86,6 +86,7 @@ they depend on changes:
   `ActiveDrawingBanner`, `DrawingRow`, `BackupImportPreview`,
   `FileDropActionDialog`, `versionHistoryHelpers`, `VersionPreviewCanvas`,
   `VersionHistoryView`, `TrashView`, `cloudLibraryAdapter`,
+  `thumbnailCache`, `thumbnailGenerator`, `DrawingThumbnail`,
   `WorkspacesManager`, and `CloudDrawingsDialog`), plus zero-dependency
   ZIP export/import in `data/zipBackup.ts` and pure library sync/merge
   logic in `data/cloudLibrary.ts`, keeping `app-integration.patch`
@@ -120,6 +121,7 @@ to it.
 | `users/<oid>/drawings/<id>` | **My drawings** (create, autosave, rename, delete) | Plain `.excalidraw` JSON (embedded images included); name in blob metadata; updates use `If-Match` |
 | `users/<oid>/workspaces.json` | **Workspaces** (create, rename, delete, move drawings) | One small JSON index per user: the workspaces plus a drawing → workspace map. Written with `If-Match` / `If-None-Match: *`; missing means "everything is in Personal" |
 | `users/<oid>/library.json` | **Shape library** (`useHandleLibrary` via `CloudLibraryAdapter`) | Plain Excalidraw `.excalidrawlib` v2 JSON (`libraryItems` array, ≤5,000 items, ≤10 MiB); written with `If-Match` / `If-None-Match: *`; missing means empty |
+| `users/<oid>/thumbnails/<id>` | **My drawings** (best-effort async upload after save/create/copy) | Optional PNG/WebP raster preview (≤256 KiB, magic-byte + dimension validated, never raw SVG or inlined in list JSON); served with `ETag`, `If-None-Match` → `304`, `nosniff`, and sandbox CSP |
 
 Share-link, room and file payloads are **encrypted in the browser**. The
 key is only in the URL fragment (`#json=<id>,<key>` / `#room=<id>,<key>`)
@@ -137,6 +139,7 @@ Resource bounds (backend env vars):
 | `FILE_LIMIT_BYTES` | 5 MiB | Max image body (the frontend caps images at ~4 MiB) |
 | `DRAWING_LIMIT_BYTES` | 32 MiB | Max My drawings body (images are embedded, so larger than a scene) |
 | `LIBRARY_LIMIT_BYTES` | 10 MiB | Max per-user shape library body (`library.json`, ≤5,000 items) |
+| `THUMBNAIL_LIMIT_BYTES` | 256 KiB | Max per-drawing raster thumbnail body (PNG/WebP, ≤4096×4096 px) |
 | `UPLOAD_BUDGET_BYTES` | 128 MiB in Azure | Total request bytes buffered at once; beyond that → `503 Retry-After` |
 | `WS_MAX_MESSAGE_BYTES` | 5 MiB | Max Socket.IO message |
 | room IDs / rooms per socket | ≤128 chars / ≤16 | Bounds relay memory |
@@ -241,6 +244,26 @@ top right, or from **Menu → My drawings**.
   both tabs' additions and respecting explicit deletions), and trigger
   immediate flushes for `#addLibrary=` URL imports. On sign-out, a
   terminal guard wipes local IDB/metadata without overwriting the server.
+- **Thumbnails & List/Grid view:** After non-keepalive saves, creates,
+  active version restores, and "Open as copy", `ThumbnailUploadScheduler`
+  yields a macrotask and asynchronously renders a ≤320 px WebP/PNG
+  preview (`exportEmbedScene: false`, `exportScale: 1`, `"transparent"`
+  mapped to `#ffffff` for dark-mode legibility) via `exportToBlob` and
+  uploads it best-effort to `PUT /api/v2/me/drawings/<id>/thumbnail`
+  (throttled to 10 s per drawing; never blocks or fails autosave; never
+  runs on unload/keepalive or sign-out). My drawings loads previews lazily
+  with a shared `IntersectionObserver` scoped strictly to the scrollable
+  list (`rootMargin: 120px 0px`), backed by a bounded ref-counted LRU
+  cache (`maxEntries = 100`, `maxConcurrent = 6`, 60 s TTL on `404`,
+  transient errors never cached, `cache: "no-store"` with manual
+  `If-None-Match` for deterministic `304` URL reuse and `"no-cache"` on
+  initial uncached fetches, and `AbortSignal`
+  cancellation before delete/restore/sign-out). A compact **List / Grid**
+  toggle persists in `localStorage`. Drawings without a thumbnail show a
+  placeholder icon; duplicates copy and deletes/restores remove
+  thumbnails best-effort. (A rare concurrent `DELETE` racing an in-flight
+  `PUT /thumbnail` could leave a single unreferenced user-scoped blob;
+  accepted to avoid an extra round-trip per request.)
 
 **Workspaces.** Drawings can be grouped into personal, flat workspaces
 (at most 50 per user). The list shows one collapsible group per workspace:
@@ -292,6 +315,8 @@ backend logs a warning); **never set it in Azure**.
 | `POST /me/drawings?name=[&workspaceId=]` | Create from a scene JSON body → `201` + `ETag`; unknown workspace → `404` |
 | `GET /me/drawings/<id>` | Scene JSON + `ETag`, `X-Drawing-Name` |
 | `PUT /me/drawings/<id>[?name=]` | Save; `If-Match` → `412` on conflict, `404` if deleted |
+| `GET /me/drawings/<id>/thumbnail` | Optional PNG/WebP preview + `ETag`, `Cache-Control: private, max-age=300`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`; `If-None-Match` → `304`; `404` when absent |
+| `PUT /me/drawings/<id>/thumbnail` | Validate `Content-Type`, parent existence (`404`), magic bytes/dimensions (PNG/WebP → `400`), `THUMBNAIL_LIMIT_BYTES` (`413`), and `UploadBudget` (`503`) → `200` + `ETag` |
 | `POST /me/drawings/<id>/duplicate` | Server-side copy into the same workspace as `<name> (copy)` → `201` + `ETag`; `409` if workspace is being deleted |
 | `GET /me/drawings/<id>/versions` | Latest ≤50 non-deleted versions (`versionId`, `isCurrentVersion`, `updatedAt`, `size`, `name`), newest first |
 | `GET /me/drawings/<id>/versions/<versionId>` | Read specific snapshot JSON (`X-Drawing-Name`, `X-Drawing-Version-Id`, `ETag`); strict RFC3339 calendar validation → `400`; missing → `404` |
@@ -420,6 +445,5 @@ restores saved state for reruns; fresh deployments (including
 
 ## Future work
 
-- My drawings: thumbnails, and an option to encrypt drawings with a
-  user-held key.
+- My drawings: an option to encrypt drawings with a user-held key.
 - Automated Azure deployment from GitHub Actions via OIDC (optional).
