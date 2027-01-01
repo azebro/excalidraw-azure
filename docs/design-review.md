@@ -607,3 +607,27 @@ Code review (before pushing PR):
 | 6 | Low | Grid-view checkbox lacked a backing surface over dark thumbnail corners | ✅ Fixed: added `--island-bg-color` backing and subtle shadow on `.CloudDrawingsDialog__item--grid .CloudDrawingsDialog__item-select` |
 | 7 | Low | Targeted test gaps (WebP dimension rejections, `UploadBudget` 503 on `PUT /thumbnail`, workspace thumbnail delete fault injection, `cancel()` + immediate, `resetSignedOut()`, scrolled-in `naturalWidth > 0`) | ✅ Fixed across `server.test.js`, `thumbnailCache.test.ts`, and `e2e/drawings.mjs` |
 | 8 | Low | `docs/architecture.md` described `cache: "no-store"` unconditionally instead of `"no-store"` with `If-None-Match` and `"no-cache"` on uncached fetches | ✅ Fixed |
+
+## Round 17 — Wave 0: Node 26 upgrade, dev CVE overrides, and roadmap tracker (2027-01-01)
+
+Tagged and released `v1.1.0` (`ccc0a90`), synced GitHub Project #20 (`#1`–`#9`
+Done, `#10`/`#19`/`#20`/`#21` Ready, `#11` Backlog), added `tasks/plan.md` and
+`tasks/todo.md`, upgraded `backend/Dockerfile` (`node:26-alpine`),
+`web/Dockerfile` (`node:26-bookworm` + pinned `yarn@1.22.22`), and
+`.github/workflows/ci.yml` (`node-version: 26`), and added dev-only overrides
+for Dependabot alerts `#1` (`uuid`) and `#2`
+(`@opentelemetry/instrumentation-http`) in `backend/package.json` /
+`backend/package-lock.json`.
+
+Code review (before committing):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | `backend/package-lock.json` resolved 5 overridden packages through host `~/.npmrc` proxy (`ms-feed-25.pkgs.visualstudio.com`) with `sha1-` hashes instead of `https://registry.npmjs.org/` with `sha512-` | ✅ Fixed: regenerated cleanly inside `node:26-alpine` (npm 11) with `--registry=https://registry.npmjs.org` and verified 0 non-`npmjs.org` URLs and 0 `sha1-` hashes |
+| 2 | High | `tasks/plan.md` and `tasks/todo.md` included live deployment identifiers (`draw.zebrowski.ai`, `ca-excalidraw-vfmxxw`), contradicting `CONTRIBUTING.md` public-repo hygiene | ✅ Fixed: replaced with placeholders (`draw.example.com`, `<container-app>`) |
+| 3 | Medium | Stale `Node 24` references remained in `docs/architecture.md` (Mermaid diagram and Components table) and `CONTRIBUTING.md` | ✅ Fixed: updated to Node 26 (keeping `Node.js 22+` compatibility note) |
+| 4 | Medium | Global unscoped `overrides` in `backend/package.json` would silently apply to future production deps; `uuid@11` / `instrumentation-http@0.222` needed clean dev-only scoping | ✅ Fixed: deeply scoped under `overrides.azurite.{@azure/ms-rest-js,sequelize,applicationinsights.@azure/monitor-opentelemetry}` and re-verified with npm 11, `npm audit`, 48/48 tests, and Azurite integration |
+| 5 | Low | `web/Dockerfile` `npm install -g yarn@1.22.22` did not pass `--ignore-scripts` | ✅ Fixed: added `--ignore-scripts` (verified `yarn@1.22.22` only has a silenced `preinstall.js` check) |
+| 6 | Low | `backend/package.json` `engines.node` remained `">=22"` | 📝 Kept intentionally for local Node 22/24 dev compatibility; documented in `CONTRIBUTING.md` |
+| 7 | Low | `tasks/todo.md` clarity gaps: clarify `PRs #17, #18, #22–#25`, list `CONTRIBUTING.md` in Slice 0.2, add lockfile `registry.npmjs.org`/`sha512-` verification | ✅ Fixed |
+| 8 | Low | Historical Round 1 references in `docs/design-review.md` and `-ImageTag v1.0.0` examples in `README.md` / `docs/deployment.md` | 📝 Historical Round 1 left as-is (superseded by Round 17); `v1.0.0` examples noted for follow-up |

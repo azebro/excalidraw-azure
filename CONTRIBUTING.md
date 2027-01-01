@@ -4,7 +4,7 @@ Thanks for contributing to `excalidraw-azure`.
 
 ## Prerequisites
 
-- Node.js 22+ (Node 24 recommended; CI runs Node 24)
+- Node.js 22+ (Node 26 recommended; CI runs Node 26; `backend/package.json` keeps `engines.node >=22` for local dev compatibility)
 - PowerShell 7+ (`pwsh`) for validating deployment scripts
 - Azure CLI with Bicep (`az bicep`) for template checks
 - Docker (for building `web/` and `backend/` images locally)

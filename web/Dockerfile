@@ -11,7 +11,7 @@ ARG EXCALIDRAW_REPO=https://github.com/kitsteam/excalidraw.git
 # kitsteam/excalidraw master @ 2026-03-07 ("Merge upstream prefixed files")
 ARG EXCALIDRAW_REF=dfbfb94b162e4e389aed8f60dc0e0acf1539af71
 
-FROM node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 AS build
+FROM node:26-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be AS build
 ARG EXCALIDRAW_REPO
 ARG EXCALIDRAW_REF
 WORKDIR /src
@@ -40,6 +40,10 @@ RUN printf '%s\n' \
     'VITE_APP_BACKEND_V2_GET_URL=' \
     'VITE_APP_BACKEND_V2_POST_URL=' \
     'VITE_APP_WS_SERVER_URL=/' > .env.production.local
+
+# Node 26 official images no longer bundle Yarn / Corepack; install Yarn 1
+# explicitly so upstream's yarn.lock installs reproducibly with --frozen-lockfile.
+RUN npm install -g yarn@1.22.22 --ignore-scripts --no-audit --no-fund
 
 RUN yarn install --frozen-lockfile --network-timeout 600000
 

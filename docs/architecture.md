@@ -17,7 +17,7 @@ flowchart TB
         auth[Easy Auth sidecar - Entra ID]
         subgraph app["Container App ca-excalidraw (min 0 / max 1 replica)"]
           web["web :8080 - nginx<br/>Excalidraw SPA (kitsteam fork)<br/>routes /api/v2 + /socket.io"]
-          backend["backend :3002 - Node 24<br/>Socket.IO collab relay<br/>+ storage API"]
+          backend["backend :3002 - Node 26<br/>Socket.IO collab relay<br/>+ storage API"]
         end
         ing --> auth --> web
         web -->|"localhost /api/v2, /socket.io"| backend
@@ -42,7 +42,7 @@ flowchart TB
 | Ingress + TLS | ACA ingress, ACA-managed certificate | Your custom domain (example: `https://draw.example.com`) |
 | Authentication | ACA built-in auth (Easy Auth) + single-tenant Entra app registration | Every path (SPA, websocket, API) requires sign-in; only assigned users allowed |
 | `web` container | `web/Dockerfile`: [kitsteam/excalidraw](https://github.com/kitsteam/excalidraw) pinned commit, built with same-origin URLs, served by `nginx-unprivileged` (0.25 vCPU / 0.5 GiB) | Excalidraw editor + reverse proxy to `backend` |
-| `backend` container | `backend/` (Node 24, `socket.io`, `@azure/storage-blob`, `@azure/identity`; 0.5 vCPU / 1 GiB) | Live-collab relay + storage API (scenes / rooms / files) on Blob |
+| `backend` container | `backend/` (Node 26, `socket.io`, `@azure/storage-blob`, `@azure/identity`; 0.5 vCPU / 1 GiB) | Live-collab relay + storage API (scenes / rooms / files) on Blob |
 | Storage | StorageV2 Standard LRS, shared-key access **disabled**, versioning, 30-day soft delete, lifecycle pruning of old versions, `CanNotDelete` lock | Durable drawing storage |
 | Identity | User-assigned managed identity: `Storage Blob Data Contributor` on the **container only**, plus `AcrPull` on the registry when `deployRegistry = true` | No secrets for storage or registry |
 | Registry | Optional ACR Basic (`deployRegistry = true`, admin user disabled) or public GHCR images (`deployRegistry = false`) | Built from this repo via `az acr build`, `-LocalDocker`, or `.github/workflows/release.yml` |
@@ -407,7 +407,7 @@ room survives everyone leaving and the app scaling to zero.
 | Storage access | Entra RBAC only (shared keys and SAS disabled), role scoped to one container | Public endpoint (no VNet), but unusable without an Entra token for an authorised principal |
 | Data loss | Versioning, 30-day soft delete (blobs and container), `CanNotDelete` lock | LRS (single region) |
 | Abuse by authorised users | Per-route body limits, global upload budget (503), Socket.IO message/room limits, single replica | No per-user quotas or rate limits (personal/small-team scope); consider storage alerts |
-| Supply chain | Frontend and room relay built from pinned commit / lockfiles (`backend` and `e2e`); base images (`node:22-bookworm`, `node:24-alpine`, `nginx/nginx-unprivileged:1.30-alpine`) pinned by multi-arch `@sha256:` digest; GitHub Actions pinned by full commit SHA; Dependabot + weekly `kitsteam/excalidraw` drift check enabled | Upstream Excalidraw updates require manual patch review |
+| Supply chain | Frontend and room relay built from pinned commit / lockfiles (`backend` and `e2e`); base images (`node:26-bookworm`, `node:26-alpine`, `nginx/nginx-unprivileged:1.30-alpine`) pinned by multi-arch `@sha256:` digest; GitHub Actions pinned by full commit SHA; Dependabot + weekly `kitsteam/excalidraw` drift check enabled | Upstream Excalidraw updates require manual patch review |
 | Secrets | Only the Entra client secret (ACA secret); passed to `az` via temp file; local state gitignored with user-only ACL | Manual yearly rotation |
 
 ## Cost (light personal use, UK South, USD)
