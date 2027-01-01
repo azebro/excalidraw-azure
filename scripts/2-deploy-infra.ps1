@@ -318,7 +318,8 @@ if ($binding.certificateId) {
 # existing app currently references a different secret name, pre-add the target
 # secret while keeping the active secret intact, switch authConfig/current via
 # PUT (preserving all other fields), and then let app.bicep prune the old secret.
-$authArmUrl = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName/authConfigs/current?api-version=2025-07-01"
+$armEndpoint = (Invoke-Az cloud show --query endpoints.resourceManager -o tsv).TrimEnd('/')
+$authArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName/authConfigs/current?api-version=2025-07-01"
 if ($appState) {
     $liveAuthRaw = (& az rest --method GET --url $authArmUrl -o json 2>$null) | Out-String
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($liveAuthRaw)) {
@@ -333,7 +334,7 @@ if ($appState) {
                 Invoke-Az containerapp secret set -g $rg -n $appName --secrets "$targetAuthSecretName=$($f.identityClientId.value)" | Out-Null
             } else {
                 # Switching back to clientSecret: pass via temp mode-600 JSON PATCH (never argv).
-                $appArmUrl = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName`?api-version=2025-07-01"
+                $appArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName`?api-version=2025-07-01"
                 $secretPatchFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-secret-patch-$([guid]::NewGuid()).json"
                 Write-LocalJson -Path $secretPatchFile -Object ([ordered]@{
                     properties = [ordered]@{
