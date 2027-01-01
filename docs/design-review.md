@@ -631,3 +631,44 @@ Code review (before committing):
 | 6 | Low | `backend/package.json` `engines.node` remained `">=22"` | 📝 Kept intentionally for local Node 22/24 dev compatibility; documented in `CONTRIBUTING.md` |
 | 7 | Low | `tasks/todo.md` clarity gaps: clarify `PRs #17, #18, #22–#25`, list `CONTRIBUTING.md` in Slice 0.2, add lockfile `registry.npmjs.org`/`sha512-` verification | ✅ Fixed |
 | 8 | Low | Historical Round 1 references in `docs/design-review.md` and `-ImageTag v1.0.0` examples in `README.md` / `docs/deployment.md` | 📝 Historical Round 1 left as-is (superseded by Round 17); `v1.0.0` examples noted for follow-up |
+
+## Round 18 — Passwordless Easy Auth via Federated Identity Credentials, Issue #10 (2027-01-01)
+
+Default Easy Auth now uses Managed Identity as a Federated Identity Credential
+(MI-as-FIC): a Container App secret `override-use-mi-fic-assertion-client-id`
+holds the user-assigned identity's client ID, `authConfig` points
+`clientSecretSettingName` at it, and script 2 idempotently reconciles an Entra
+FIC (`aca-easyauth-uami-<suffix>`) right after Stage 1. Legacy client-secret
+mode remains available via `-UseClientSecret`; existing stacks keep their mode
+on bare reruns and migrate only with an explicit `-UseClientSecret:$false`.
+
+Decision review (before implementation, independent):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Silent mode switch and local `clientSecret` wipe on existing deployments | ✅ Fixed: `Resolve-EntraAuthMode` infers legacy `clientSecret` mode, inherits saved mode, and never wipes the local secret |
+| 2 | High | Secret replacement ordering risks an auth outage during a live mode switch | ✅ Fixed: script 2 adds the target secret and switches `authConfig/current` before `app.bicep` prunes the old secret |
+| 3 | High | Hardcoded commercial issuer and audience break sovereign clouds | ✅ Fixed: issuer from `az cloud show` login endpoint; audience mapped per cloud; unknown clouds rejected |
+| 4 | High | FIC matching: `(issuer, subject)` collision, immutable `name`, case sensitivity, array serialization | ✅ Fixed: `Get-FederatedCredentialAction` uses `-ceq`, checks `(issuer, subject)` before `name`, omits `name` on update, and `audiences` is `[string[]]` |
+| 5 | High | Health gate does not exercise the FIC token exchange | ✅ Mitigated: FIC reconciled before image builds with read-back; post-deploy `authConfig` and identity checks; script 2 instructs a fresh incognito sign-in before deleting legacy secrets |
+| 6 | Medium | `@secure()` parameter placed in a Bicep `var` | ✅ Fixed: only the secret name is a `var`; value inlined; zero-stderr `az bicep build` |
+| 7 | Medium | Conflicting flags, early persistence, `deploy-all` forwarding | ✅ Fixed in `Resolve-EntraAuthMode` and `deploy-all.ps1` |
+| 8 | Medium | Live migration snapshot and `authConfig` update hazards | ✅ Addressed in the live-migration runbook (full `authConfig` PUT, mode-600 snapshots, no identifiers in repo) |
+| 9 | Medium | FIC temp-file hygiene, output validation, error diagnostics | ✅ Fixed: `Write-LocalJson` temp file deleted in `finally`, JSON-array validation, `Format-FederatedCredentialError` |
+| 10 | Low | Duplicate Graph reads and `keyId` validation for cleanup hints | ✅ Fixed: single `az ad app show`; `Format-LegacySecretCleanupHints` validates GUIDs |
+| 11 | Low | CI Bicep assertions and test matrix coverage | ✅ Fixed in `ci.yml` and `scripts/test-scripts.ps1` |
+
+Code review: **independent review waived by the user, pending.** Three attempts
+to run the independent `code-reviewer` subagent failed with `RESOURCE_EXHAUSTED`
+(quota, resets ~94h). This change was merged on the strength of the
+following, not of an independent review:
+
+| # | Sev | Check | Status |
+|---|---|---|---|
+| 1 | — | `az bicep build` on all templates: zero stderr | ✅ |
+| 2 | — | CI Bicep structural assertions (run locally) | ✅ |
+| 3 | — | `scripts/test-scripts.ps1` run under real PowerShell 7 (container): 6 scripts parse, all helper assertions pass | ✅ |
+| 4 | — | Backend unit tests 48/48 | ✅ |
+| 5 | — | No deployment identifiers in tracked files | ✅ |
+| 6 | High | **Independent code review of the full #10 diff** | ⏳ Pending after quota reset; findings to be recorded here as a follow-up |
+| 7 | High | **Live migration of the production app and a fresh-incognito sign-in test** | ⏳ Not run; gated on the independent review and explicit user approval |

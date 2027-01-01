@@ -4,9 +4,12 @@ This is a template runbook for deploying your own instance. All account
 identifiers, resource names, and hostnames below are placeholders — replace
 them with values from your own deployment.
 
-The Entra client secret belongs in gitignored `scripts/entra-app.local.json`,
-with a backup in a password manager. Local state and logs contain
-deployment identifiers; keep them private.
+By default, Easy Auth uses passwordless **Federated Identity Credentials
+(MI-as-FIC)** backed by the Container App's user-assigned managed identity —
+there is no rotating Entra client secret. If you opt into the legacy
+`-UseClientSecret` fallback, the client secret belongs in gitignored
+`scripts/entra-app.local.json` with a backup in a password manager. Local state
+and logs contain deployment identifiers; keep them private.
 
 ## Select your environment
 
@@ -65,7 +68,7 @@ gh attestation verify oci://ghcr.io/azebro/excalidraw-web:<tag> --owner azebro
 | App registration (client) ID | `<client-id>` from script 1 |
 | Service principal (enterprise app) | `<service-principal-id>`; assignment required |
 | Redirect URIs | `https://draw.example.com/.auth/login/aad/callback` (replace domain) and `https://<app>.<environment>.<region>.azurecontainerapps.io/.auth/login/aad/callback` |
-| Client secret expiry | Read from your private `entra-app.local.json`; rotate before expiry (README → Operations) |
+| Auth mode | Passwordless MI-as-FIC (`override-use-mi-fic-assertion-client-id` pointing to the UAMI client ID; Entra FIC `aca-easyauth-uami-<suffix>` trusts the UAMI principal ID with cloud-aware `api://AzureADTokenExchange*` audience). Legacy `-UseClientSecret` fallback retains `clientSecret` rotation in private `entra-app.local.json` |
 
 ### DNS (example zone `example.com`)
 
@@ -104,7 +107,8 @@ deploy on ACA's default `*.azurecontainerapps.io` hostname and skip the DNS
 pause and script 3, or pass `-CustomDomain $customDomain` to bind one now or
 later). `deploy-all.ps1` forwards `-AdditionalUsers`, `-AdditionalGroups`,
 `-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`, `-ImageTag`,
-`-WebImageDigest`, `-BackendImageDigest`, and `-PrebuiltImagePrefix`. All
+`-WebImageDigest`, `-BackendImageDigest`, `-PrebuiltImagePrefix`, and
+`-UseClientSecret`. All
 scripts run in PowerShell 7+ on Windows, Linux, and macOS (DNS checks use
 `Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1
 and `deploy-all.ps1` require `-SubscriptionId` explicitly even on reruns;
@@ -130,6 +134,25 @@ deploying user. Script 2 deploys the Bicep foundation, builds the images
 with `az acr build`, deploys the app and runs the health gate. Script 3
 waits for DNS and certificate issuance, binds the certificate and checks
 TLS. See [README](../README.md#deploy) for prerequisites and operations.
+
+### Migrating an existing secret-based deployment to passwordless FIC
+
+Existing `entra-app.local.json` files with a `clientSecret` and no `authMode`
+keep using `clientSecret` mode on bare reruns (no silent mode switch). To
+migrate to FIC without downtime:
+
+1. `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -UseClientSecret:$false`
+   (keeps existing `passwordCredentials` and local `clientSecret` for rollback).
+2. `./2-deploy-infra.ps1 -UseClientSecret:$false -SkipBuild`
+   (creates/verifies the Entra FIC right after Stage 1, adds
+   `override-use-mi-fic-assertion-client-id`, switches `authConfig/current`
+   while preserving `preserveUrlFragmentsForLogins` and custom-domain SNI
+   bindings, then deploys `infra/app.bicep` and verifies post-deploy config).
+3. Verify a **fresh incognito/private browser sign-in** (the automated health
+   gate only checks unauthenticated redirects, not the callback token exchange).
+4. Delete the old Entra client secret(s) using the `az ad app credential delete`
+   commands printed by script 2, and clear `clientSecret` /
+   `clientSecretExpiry` from `scripts/entra-app.local.json`.
 
 ## Historical deployment lessons
 

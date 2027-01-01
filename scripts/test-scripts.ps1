@@ -322,6 +322,116 @@ Assert-Equal ($emptyErr -match 'no error details returned') $true 'null raw erro
 $otherErr = Format-GroupAssignmentError -GroupRef 'Team' -RawError 'Network timeout (correlation 40312345)'
 Assert-Equal ($otherErr -match 'correlation 40312345' -and $otherErr -notmatch 'Entra ID Free') $true 'unrelated error with 403 substring does not falsely claim license issue'
 
+# Resolve-EntraAuthMode
+$authFresh = Resolve-EntraAuthMode -BoundParams @{}
+Assert-Equal "$($authFresh.authMode)|$($authFresh.useFederatedIdentityCredential)" 'fic|True' 'fresh default uses FIC'
+
+$legacySecretEntra = [pscustomobject]@{ clientSecret = 'existing-secret' }
+$authLegacy = Resolve-EntraAuthMode -EntraState $legacySecretEntra -BoundParams @{}
+Assert-Equal "$($authLegacy.authMode)|$($authLegacy.useFederatedIdentityCredential)" 'clientSecret|False' 'legacy clientSecret state inherits clientSecret'
+
+$authMigrate = Resolve-EntraAuthMode -UseClientSecret:$false -EntraState $legacySecretEntra -BoundParams @{ UseClientSecret = $false }
+Assert-Equal "$($authMigrate.authMode)|$($authMigrate.useFederatedIdentityCredential)" 'fic|True' 'explicit -UseClientSecret:$false migrates legacy stack to FIC'
+
+$authRotate = Resolve-EntraAuthMode -RotateSecret -EntraState ([pscustomobject]@{ authMode = 'fic' }) -BoundParams @{ RotateSecret = $true }
+Assert-Equal $authRotate.authMode 'clientSecret' '-RotateSecret selects clientSecret'
+
+$authInheritFic = Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ authMode = 'fic' }) -DeployState ([pscustomobject]@{ authMode = 'fic' }) -BoundParams @{}
+Assert-Equal $authInheritFic.authMode 'fic' 'saved fic inherits fic'
+
+Assert-Throws {
+    Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ authMode = 'fic' }) -DeployState ([pscustomobject]@{ authMode = 'clientSecret' }) -BoundParams @{}
+} 'authMode differs' 'mismatched saved authMode rejected without explicit override'
+Assert-Throws {
+    Resolve-EntraAuthMode -UseClientSecret:$false -RotateSecret -BoundParams @{ UseClientSecret = $false; RotateSecret = $true }
+} 'cannot be combined' '-RotateSecret rejected with -UseClientSecret:$false'
+Assert-Throws {
+    Resolve-EntraAuthMode -SecretYears 2 -BoundParams @{ SecretYears = 2 }
+} 'only valid with -UseClientSecret' '-SecretYears rejected in fic mode'
+Assert-Throws {
+    Resolve-EntraAuthMode -UseClientSecret -SecretYears 0 -BoundParams @{ UseClientSecret = $true; SecretYears = 0 }
+} 'at least 1' '-SecretYears < 1 rejected in clientSecret mode'
+Assert-Throws {
+    Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ authMode = 'FIC' }) -BoundParams @{}
+} 'Unknown authMode' 'unknown/uppercase entra authMode rejected'
+Assert-Throws {
+    Resolve-EntraAuthMode -DeployState ([pscustomobject]@{ authMode = 'bogus' }) -BoundParams @{}
+} 'Unknown authMode' 'unknown deploy authMode rejected'
+
+function Invoke-AuthModeWrapper {
+    param([switch]$UseClientSecret, [switch]$RotateSecret, [AllowNull()]$EntraState = $null)
+    return Resolve-EntraAuthMode -UseClientSecret:$UseClientSecret -RotateSecret:$RotateSecret -EntraState $EntraState -BoundParams $PSBoundParameters
+}
+$wrapMigrate = Invoke-AuthModeWrapper -UseClientSecret:$false -EntraState $legacySecretEntra
+Assert-Equal $wrapMigrate.authMode 'fic' 'PSBoundParameters preserves explicit -UseClientSecret:$false'
+$wrapInherit = Invoke-AuthModeWrapper -EntraState $legacySecretEntra
+Assert-Equal $wrapInherit.authMode 'clientSecret' 'PSBoundParameters inherits legacy clientSecret when unbound'
+
+# Resolve-FederatedCredentialSpec
+$tid = '11111111-2222-3333-4444-555555555555'
+$uamiPid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+$ficPub = Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureCloud' -LoginEndpoint 'https://login.microsoftonline.com/'
+Assert-Equal $ficPub.name 'aca-easyauth-uami-abc123' 'FIC name includes suffix'
+Assert-Equal $ficPub.issuer "https://login.microsoftonline.com/$tid/v2.0" 'FIC issuer trims trailing slash'
+Assert-Equal $ficPub.subject $uamiPid.ToLowerInvariant() 'FIC subject lowercased'
+Assert-ArrayEqual $ficPub.audiences @('api://AzureADTokenExchange') 'AzureCloud FIC audience'
+Assert-Equal (($ficPub | ConvertTo-Json -Compress) -match '"audiences":\["api://AzureADTokenExchange"\]') $true 'audiences serializes as JSON array'
+
+$ficGov = Resolve-FederatedCredentialSpec -NameSuffix 'gov1' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureUSGovernment' -LoginEndpoint 'https://login.microsoftonline.us'
+Assert-ArrayEqual $ficGov.audiences @('api://AzureADTokenExchangeUSGov') 'AzureUSGovernment FIC audience'
+$ficCn = Resolve-FederatedCredentialSpec -NameSuffix 'chn12345' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureChinaCloud' -LoginEndpoint 'https://login.chinacloudapi.cn'
+Assert-ArrayEqual $ficCn.audiences @('api://AzureADTokenExchangeChina') 'AzureChinaCloud FIC audience'
+
+Assert-Throws {
+    Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureGermanCloud'
+} 'Unsupported Azure cloud' 'unknown cloud rejected'
+Assert-Throws {
+    Resolve-FederatedCredentialSpec -NameSuffix 'BAD!' -TenantId $tid -IdentityPrincipalId $uamiPid
+} 'Invalid NameSuffix' 'invalid NameSuffix rejected'
+Assert-Throws {
+    Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId 'not-a-guid' -IdentityPrincipalId $uamiPid
+} 'Invalid TenantId' 'invalid TenantId rejected'
+Assert-Throws {
+    Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId 'not-a-guid'
+} 'Invalid IdentityPrincipalId' 'invalid IdentityPrincipalId rejected'
+Assert-Throws {
+    Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -LoginEndpoint 'http://login.microsoftonline.com'
+} 'Invalid LoginEndpoint' 'non-HTTPS login endpoint rejected'
+
+# Get-FederatedCredentialAction
+$createPlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @()
+Assert-Equal $createPlan.action 'create' 'empty FIC list creates'
+Assert-Equal $createPlan.payload.name $ficPub.name 'create payload includes name'
+
+$exactCred = [pscustomobject]@{ id = 'cred-1'; name = $ficPub.name; issuer = $ficPub.issuer; subject = $ficPub.subject; audiences = @('api://AzureADTokenExchange') }
+$noopPlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($exactCred)
+Assert-Equal $noopPlan.action 'noop' 'exact case-sensitive FIC is noop'
+
+$caseMismatchCred = [pscustomobject]@{ id = 'cred-2'; name = $ficPub.name; issuer = $ficPub.issuer; subject = $ficPub.subject.ToUpperInvariant(); audiences = @('api://AzureADTokenExchange') }
+$casePlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($caseMismatchCred)
+Assert-Equal "$($casePlan.action)|$($casePlan.targetId)|$($casePlan.payload.Contains('name'))" 'update|cred-2|False' 'case-mismatch subject triggers update without immutable name'
+
+$collisionCred = [pscustomobject]@{ id = 'cred-3'; name = 'other-name'; issuer = $ficPub.issuer; subject = $ficPub.subject; audiences = @('api://wrong') }
+$collisionPlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($collisionCred)
+Assert-Equal "$($collisionPlan.action)|$($collisionPlan.targetId)|$($collisionPlan.payload.Contains('name'))" 'update|cred-3|False' '(issuer, subject) collision triggers update instead of create 409'
+
+$staleNameCred = [pscustomobject]@{ id = 'cred-4'; name = $ficPub.name; issuer = $ficPub.issuer; subject = '99999999-9999-9999-9999-999999999999'; audiences = @('api://AzureADTokenExchange') }
+$staleNamePlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($staleNameCred)
+Assert-Equal "$($staleNamePlan.action)|$($staleNamePlan.targetId)|$($staleNamePlan.payload.Contains('name'))" 'update|cred-4|False' 'same name with stale subject triggers update without immutable name'
+
+# Format-LegacySecretCleanupHints & Format-FederatedCredentialError
+$hintLines = @(Format-LegacySecretCleanupHints -AppId $tid -PasswordCredentials @(
+    [pscustomobject]@{ keyId = '22222222-2222-2222-2222-222222222222'; displayName = $null; endDateTime = '2027-10-20T00:00:00Z' },
+    [pscustomobject]@{ keyId = 'not-a-guid'; displayName = 'skip-me' }
+) -HasLocalSecret $true)
+Assert-Equal (($hintLines -join "`n") -match '22222222-2222-2222-2222-222222222222') $true 'cleanup hint includes valid keyId'
+Assert-Equal (($hintLines -join "`n") -match 'not-a-guid') $false 'cleanup hint skips invalid keyId'
+Assert-Equal (($hintLines -join "`n") -match '\(unnamed\)') $true 'cleanup hint tolerates null displayName'
+Assert-Equal (($hintLines -join "`n") -match 'entra-app\.local\.json') $true 'cleanup hint mentions local secret cleanup'
+
+$ficErr = Format-FederatedCredentialError -Action 'create' -AppId $tid -RawError 'Insufficient privileges'
+Assert-Equal ($ficErr -match '20 federated identity credentials' -and $ficErr -match '-UseClientSecret') $true 'FIC error includes quota and fallback guidance'
+
 # Write-LocalJson deep serialization + restrictive file mode.
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-script-test-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $tmpDir | Out-Null

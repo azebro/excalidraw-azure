@@ -17,7 +17,8 @@ param(
     [string]$ImageTag = "",
     [string]$WebImageDigest = "",
     [string]$BackendImageDigest = "",
-    [string]$PrebuiltImagePrefix = ""
+    [string]$PrebuiltImagePrefix = "",
+    [switch]$UseClientSecret
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +28,12 @@ $deployStateFile = Join-Path $PSScriptRoot "deploy-output.local.json"
 $existingState = Read-LocalJson $deployStateFile
 $existingEntra = Read-LocalJson (Join-Path $PSScriptRoot "entra-app.local.json")
 
-# Fail fast on invalid image/domain options before mutating Entra ID.
+# Fail fast on invalid auth/image/domain options before mutating Entra ID.
+[void](Resolve-EntraAuthMode `
+    -UseClientSecret:$UseClientSecret `
+    -EntraState $existingEntra `
+    -DeployState $existingState `
+    -BoundParams $PSBoundParameters)
 [void](Resolve-ImageDeploymentConfig `
     -UsePrebuiltImages:$UsePrebuiltImages `
     -ImageTag $ImageTag `
@@ -52,6 +58,7 @@ $step1Params = @{
 if ($PSBoundParameters.ContainsKey('CustomDomain')) { $step1Params.CustomDomain = $effectiveDomain }
 if ($AdditionalUsers.Count -gt 0) { $step1Params.AdditionalUsers = $AdditionalUsers }
 if ($AdditionalGroups.Count -gt 0) { $step1Params.AdditionalGroups = $AdditionalGroups }
+if ($PSBoundParameters.ContainsKey('UseClientSecret')) { $step1Params.UseClientSecret = $UseClientSecret }
 & (Join-Path $PSScriptRoot "1-register-entra-app.ps1") @step1Params
 
 $step2Params = @{
@@ -67,6 +74,7 @@ if ($PSBoundParameters.ContainsKey('ImageTag')) { $step2Params.ImageTag = $Image
 if ($PSBoundParameters.ContainsKey('WebImageDigest')) { $step2Params.WebImageDigest = $WebImageDigest }
 if ($PSBoundParameters.ContainsKey('BackendImageDigest')) { $step2Params.BackendImageDigest = $BackendImageDigest }
 if ($PSBoundParameters.ContainsKey('PrebuiltImagePrefix')) { $step2Params.PrebuiltImagePrefix = $PrebuiltImagePrefix }
+if ($PSBoundParameters.ContainsKey('UseClientSecret')) { $step2Params.UseClientSecret = $UseClientSecret }
 
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot "2-deploy-infra.ps1") @step2Params

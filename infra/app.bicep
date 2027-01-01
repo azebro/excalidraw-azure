@@ -17,8 +17,14 @@ param webImage string
 param backendImage string
 param entraTenantId string
 param entraClientId string
+// Use Managed Identity as a Federated Identity Credential (MI-as-FIC) for
+// Easy Auth instead of a rotating Entra client secret.
+param useFederatedIdentityCredential bool = true
+// Required only when useFederatedIdentityCredential is false. Guarded in
+// 2-deploy-infra.ps1 before deploying; kept @secure() and NOT stored in a
+// Bicep var to avoid ARM/Bicep linter warnings.
 @secure()
-param entraClientSecret string
+param entraClientSecret string = ''
 // Custom domain to keep bound across redeploys (ingress.customDomains is
 // replaced on every deployment, so leaving it out would unbind it).
 // 2-deploy-infra.ps1 resolves both values from the live app and the
@@ -42,6 +48,13 @@ var customDomains = empty(customDomainName)
             bindingType: 'SniEnabled'
           }
     ]
+
+// ACA Easy Auth selects MI-as-FIC when clientSecretSettingName points to the
+// lowercase sentinel secret 'override-use-mi-fic-assertion-client-id' holding
+// the user-assigned managed identity's clientId (NOT the Entra app clientId).
+var authSecretName = useFederatedIdentityCredential
+  ? 'override-use-mi-fic-assertion-client-id'
+  : 'entra-client-secret'
 
 resource containerApp 'Microsoft.App/containerApps@2025-07-01' = {
   name: containerAppName
@@ -73,8 +86,11 @@ resource containerApp 'Microsoft.App/containerApps@2025-07-01' = {
           ]
       secrets: [
         {
-          name: 'entra-client-secret'
-          value: entraClientSecret
+          name: authSecretName
+          // In FIC mode, ACA requires the non-secret UAMI clientId inside this
+          // sentinel secret; in legacy mode, entraClientSecret is @secure().
+          #disable-next-line use-secure-value-for-secure-inputs
+          value: useFederatedIdentityCredential ? identityClientId : entraClientSecret
         }
       ]
     }
@@ -193,7 +209,7 @@ resource authConfig 'Microsoft.App/containerApps/authConfigs@2025-07-01' = {
         enabled: true
         registration: {
           clientId: entraClientId
-          clientSecretSettingName: 'entra-client-secret'
+          clientSecretSettingName: authSecretName
           openIdIssuer: '${environment().authentication.loginEndpoint}${entraTenantId}/v2.0'
         }
       }

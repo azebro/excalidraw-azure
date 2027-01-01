@@ -663,3 +663,298 @@ function Resolve-ImageDeploymentConfig {
         backendImage        = $backendImage
     }
 }
+
+function Resolve-EntraAuthMode {
+    <#
+    .SYNOPSIS
+      Resolves 'fic' (passwordless MI-as-FIC) vs 'clientSecret' safely across
+      fresh, legacy, and migrating deployments.
+    .DESCRIPTION
+      Preserves backward compatibility for legacy entra-app.local.json files
+      without authMode (non-empty clientSecret is treated as 'clientSecret').
+      Bare reruns inherit the saved mode so existing secret-based stacks are
+      never silently switched to FIC or stripped of their local secret.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [switch]$UseClientSecret,
+        [switch]$RotateSecret,
+        [int]$SecretYears = 1,
+        [AllowNull()]$EntraState = $null,
+        [AllowNull()]$DeployState = $null,
+        [System.Collections.IDictionary]$BoundParams = @{}
+    )
+
+    $getProp = {
+        param($Obj, [string]$Name)
+        if ($null -eq $Obj) { return '' }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($Name)) { return "$($Obj[$Name])" }
+            return ''
+        }
+        $p = $Obj.PSObject.Properties[$Name]
+        if ($p -and $null -ne $p.Value) { return "$($p.Value)" }
+        return ''
+    }
+
+    $entraSaved = $null
+    if ($EntraState) {
+        $rawEntraMode = & $getProp $EntraState 'authMode'
+        if (-not [string]::IsNullOrWhiteSpace($rawEntraMode)) {
+            if ($rawEntraMode -cnotin @('fic', 'clientSecret')) {
+                throw "Unknown authMode '$rawEntraMode' in scripts/entra-app.local.json. Expected 'fic' or 'clientSecret'."
+            }
+            $entraSaved = $rawEntraMode
+        } elseif (-not [string]::IsNullOrWhiteSpace((& $getProp $EntraState 'clientSecret'))) {
+            $entraSaved = 'clientSecret'
+        }
+    }
+
+    $deploySaved = $null
+    if ($DeployState) {
+        $rawDeployMode = & $getProp $DeployState 'authMode'
+        if (-not [string]::IsNullOrWhiteSpace($rawDeployMode)) {
+            if ($rawDeployMode -cnotin @('fic', 'clientSecret')) {
+                throw "Unknown authMode '$rawDeployMode' in scripts/deploy-output.local.json. Expected 'fic' or 'clientSecret'."
+            }
+            $deploySaved = $rawDeployMode
+        }
+    }
+
+    $hasBoundUseSecret = $BoundParams.ContainsKey('UseClientSecret')
+    if ($hasBoundUseSecret -and (-not $UseClientSecret) -and $RotateSecret) {
+        throw "-RotateSecret cannot be combined with -UseClientSecret:`$false."
+    }
+
+    if ($hasBoundUseSecret) {
+        $mode = if ($UseClientSecret) { 'clientSecret' } else { 'fic' }
+    } elseif ($RotateSecret) {
+        $mode = 'clientSecret'
+    } else {
+        if ($entraSaved -and $deploySaved -and $entraSaved -cne $deploySaved) {
+            throw "Saved authMode differs between entra-app.local.json ('$entraSaved') and deploy-output.local.json ('$deploySaved'). Pass -UseClientSecret or -UseClientSecret:`$false explicitly to reconcile."
+        }
+        $mode = if ($entraSaved) { $entraSaved } elseif ($deploySaved) { $deploySaved } else { 'fic' }
+    }
+
+    if ($mode -ceq 'fic' -and $BoundParams.ContainsKey('SecretYears')) {
+        throw "-SecretYears is only valid with -UseClientSecret."
+    }
+    if ($mode -ceq 'clientSecret' -and $SecretYears -lt 1) {
+        throw "-SecretYears must be at least 1."
+    }
+
+    return [ordered]@{
+        authMode                       = $mode
+        useFederatedIdentityCredential = ($mode -ceq 'fic')
+    }
+}
+
+function Resolve-FederatedCredentialSpec {
+    <#
+    .SYNOPSIS
+      Builds a cloud-aware Entra Federated Identity Credential specification
+      for ACA Easy Auth (MI-as-FIC).
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [Parameter(Mandatory)][string]$NameSuffix,
+        [Parameter(Mandatory)][string]$TenantId,
+        [Parameter(Mandatory)][string]$IdentityPrincipalId,
+        [string]$CloudName = 'AzureCloud',
+        [string]$LoginEndpoint = 'https://login.microsoftonline.com'
+    )
+
+    $suffix = $NameSuffix.Trim()
+    if ($suffix -cnotmatch '^[a-z0-9]{4,8}\z') {
+        throw "Invalid NameSuffix '$NameSuffix'. Expected 4-8 lowercase alphanumeric characters."
+    }
+    if (-not (Test-GuidString $TenantId)) {
+        throw "Invalid TenantId '$TenantId'. Expected a GUID."
+    }
+    if (-not (Test-GuidString $IdentityPrincipalId)) {
+        throw "Invalid IdentityPrincipalId '$IdentityPrincipalId'. Expected a GUID."
+    }
+
+    $audience = switch -Exact ($CloudName.Trim()) {
+        'AzureCloud'        { 'api://AzureADTokenExchange' }
+        'AzureUSGovernment' { 'api://AzureADTokenExchangeUSGov' }
+        'AzureChinaCloud'   { 'api://AzureADTokenExchangeChina' }
+        default {
+            throw "Unsupported Azure cloud '$CloudName' for Federated Identity Credential audience mapping. Use -UseClientSecret or extend Resolve-FederatedCredentialSpec."
+        }
+    }
+
+    $endpoint = $LoginEndpoint.Trim().TrimEnd('/')
+    if ($endpoint -notmatch '^https://[^/\s]+\z') {
+        throw "Invalid LoginEndpoint '$LoginEndpoint'. Expected an HTTPS base URL such as 'https://login.microsoftonline.com'."
+    }
+
+    $tid = $TenantId.Trim().ToLowerInvariant()
+    $pidLower = $IdentityPrincipalId.Trim().ToLowerInvariant()
+
+    return [ordered]@{
+        name        = "aca-easyauth-uami-$suffix"
+        issuer      = "$endpoint/$tid/v2.0"
+        subject     = $pidLower
+        audiences   = [string[]]@($audience)
+        description = "Azure Container Apps Easy Auth (MI-as-FIC) for ca-excalidraw-$suffix"
+    }
+}
+
+function Test-ExactStringArrayEqual {
+    param(
+        [AllowNull()][object[]]$Left,
+        [AllowNull()][object[]]$Right
+    )
+    $l = @($Left | Where-Object { $null -ne $_ } | ForEach-Object { "$_" })
+    $r = @($Right | Where-Object { $null -ne $_ } | ForEach-Object { "$_" })
+    if ($l.Count -ne $r.Count) { return $false }
+    for ($i = 0; $i -lt $l.Count; $i++) {
+        if ($l[$i] -cne $r[$i]) { return $false }
+    }
+    return $true
+}
+
+function Get-FederatedCredentialAction {
+    <#
+    .SYNOPSIS
+      Compares the desired FIC spec against existing Entra FICs using exact
+      case-sensitive matching and returns 'noop', 'update', or 'create'.
+    .DESCRIPTION
+      Entra enforces uniqueness on both name and (issuer, subject). Checking
+      (issuer, subject) before name prevents HTTP 409 conflicts when a
+      credential already exists under a different name, and update payloads
+      omit the immutable 'name' property.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)]$Spec,
+        [AllowNull()][object[]]$ExistingCredentials = @()
+    )
+
+    $list = @($ExistingCredentials | Where-Object { $_ })
+    $specAudiences = [string[]]@($Spec.audiences | ForEach-Object { "$_" })
+
+    # 1. Exact match on (issuer, subject, audiences) -> noop.
+    foreach ($cred in $list) {
+        if ("$($cred.issuer)" -ceq "$($Spec.issuer)" -and
+            "$($cred.subject)" -ceq "$($Spec.subject)" -and
+            (Test-ExactStringArrayEqual -Left @($cred.audiences) -Right $specAudiences)) {
+            return @{
+                action       = 'noop'
+                targetId     = "$($cred.id)"
+                existingName = "$($cred.name)"
+                payload      = $null
+            }
+        }
+    }
+
+    $updatePayload = [ordered]@{
+        issuer      = "$($Spec.issuer)"
+        subject     = "$($Spec.subject)"
+        audiences   = $specAudiences
+        description = "$($Spec.description)"
+    }
+
+    # 2. Collision on (issuer, subject) with different audiences -> update in place.
+    foreach ($cred in $list) {
+        if ("$($cred.issuer)" -ceq "$($Spec.issuer)" -and
+            "$($cred.subject)" -ceq "$($Spec.subject)") {
+            return @{
+                action       = 'update'
+                targetId     = "$($cred.id)"
+                existingName = "$($cred.name)"
+                payload      = $updatePayload
+            }
+        }
+    }
+
+    # 3. Existing credential with same name (e.g. recreated UAMI) -> update in place.
+    foreach ($cred in $list) {
+        if ("$($cred.name)" -ceq "$($Spec.name)") {
+            return @{
+                action       = 'update'
+                targetId     = "$($cred.id)"
+                existingName = "$($cred.name)"
+                payload      = $updatePayload
+            }
+        }
+    }
+
+    # 4. Create new credential.
+    return @{
+        action       = 'create'
+        targetId     = ''
+        existingName = ''
+        payload      = [ordered]@{
+            name        = "$($Spec.name)"
+            issuer      = "$($Spec.issuer)"
+            subject     = "$($Spec.subject)"
+            audiences   = $specAudiences
+            description = "$($Spec.description)"
+        }
+    }
+}
+
+function Format-LegacySecretCleanupHints {
+    <#
+    .SYNOPSIS
+      Formats post-migration cleanup commands for legacy Entra client secrets
+      after the operator verifies a fresh incognito browser sign-in.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$AppId,
+        [AllowNull()][object[]]$PasswordCredentials = @(),
+        [bool]$HasLocalSecret = $false
+    )
+
+    $lines = @()
+    $getField = {
+        param($Obj, [string]$Name)
+        if ($null -eq $Obj) { return '' }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($Name)) { return "$($Obj[$Name])" }
+            return ''
+        }
+        $p = $Obj.PSObject.Properties[$Name]
+        if ($p -and $null -ne $p.Value) { return "$($p.Value)" }
+        return ''
+    }
+    $creds = @($PasswordCredentials | Where-Object { $_ -and (Test-GuidString (& $getField $_ 'keyId')) })
+    if ($creds.Count -gt 0) {
+        $lines += "After verifying a fresh incognito/private browser sign-in (and confirming callbacks work), delete the legacy Entra client secret(s):"
+        foreach ($c in $creds) {
+            $keyId = & $getField $c 'keyId'
+            $rawLabel = & $getField $c 'displayName'
+            $label = if ([string]::IsNullOrWhiteSpace($rawLabel)) { '(unnamed)' } else { $rawLabel }
+            $rawExp = & $getField $c 'endDateTime'
+            $exp = if (-not [string]::IsNullOrWhiteSpace($rawExp)) { " (expires $rawExp)" } else { '' }
+            $lines += "  az ad app credential delete --id $AppId --key-id $keyId   # $label$exp"
+        }
+    }
+    if ($HasLocalSecret) {
+        $lines += "Once legacy Entra secrets are deleted, clear 'clientSecret' and 'clientSecretExpiry' from scripts/entra-app.local.json."
+    }
+    return $lines
+}
+
+function Format-FederatedCredentialError {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Action,
+        [Parameter(Mandatory)][string]$AppId,
+        [AllowNull()][AllowEmptyString()][string]$RawError = ''
+    )
+    $detail = if ([string]::IsNullOrWhiteSpace($RawError)) { '(no error details returned)' } else { $RawError.Trim() }
+    return "Failed to $Action Entra Federated Identity Credential on app '$AppId': $detail`n" +
+        "Check that the signed-in account is an Owner of the app registration or holds Application Administrator / Cloud Application Administrator, " +
+        "and that the app has not exceeded Entra's limit of 20 federated identity credentials per application. " +
+        "To fall back temporarily to a rotating client secret, rerun with -UseClientSecret."
+}

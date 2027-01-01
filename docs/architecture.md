@@ -408,7 +408,7 @@ room survives everyone leaving and the app scaling to zero.
 | Data loss | Versioning, 30-day soft delete (blobs and container), `CanNotDelete` lock | LRS (single region) |
 | Abuse by authorised users | Per-route body limits, global upload budget (503), Socket.IO message/room limits, single replica | No per-user quotas or rate limits (personal/small-team scope); consider storage alerts |
 | Supply chain | Frontend and room relay built from pinned commit / lockfiles (`backend` and `e2e`); base images (`node:26-bookworm`, `node:26-alpine`, `nginx/nginx-unprivileged:1.30-alpine`) pinned by multi-arch `@sha256:` digest; GitHub Actions pinned by full commit SHA; Dependabot + weekly `kitsteam/excalidraw` drift check enabled | Upstream Excalidraw updates require manual patch review |
-| Secrets | Only the Entra client secret (ACA secret); passed to `az` via temp file; local state gitignored with user-only ACL | Manual yearly rotation |
+| Secrets | None by default (Easy Auth uses passwordless MI-as-FIC via `override-use-mi-fic-assertion-client-id`); optional legacy `-UseClientSecret` stored as ACA secret | Verify incognito browser login after FIC migration before deleting legacy secrets |
 
 ## Cost (light personal use, UK South, USD)
 
@@ -427,11 +427,12 @@ and cuts ~$5/month.
 ## Deployment pipeline
 
 ```
-1-register-entra-app.ps1   Entra app (+ assignment), secret -> scripts/entra-app.local.json
+1-register-entra-app.ps1   Entra app (+ assignment), passwordless FIC mode -> scripts/entra-app.local.json
 2-deploy-infra.ps1
-   [1/3] infra/main.bicep   RG, LA, ACA env, ACR, Storage, UAMI + roles
+   [1/3] infra/main.bicep   RG, LA, ACA env, ACR, Storage, UAMI + roles (outputs identityPrincipalId)
+         FIC reconcile      idempotently create/update Entra FIC for UAMI principalId
    [2/3] az acr build       backend/ and web/ -> crexcalidraw<sfx>.azurecr.io/*:<utc>-<sha>
-   [3/3] infra/app.bicep    Container App + authConfig (new revision)
+   [3/3] infra/app.bicep    Container App + authConfig (MI-as-FIC sentinel, new revision)
 3-configure-custom-domain.ps1   verify DNS -> hostname add -> request managed cert
                                 -> wait until issued -> bind --certificate (SNI) -> TLS check
 ```

@@ -92,4 +92,5 @@ output storageBlobEndpoint string = storage.outputs.blobEndpoint
 output storageContainerName string = storage.outputs.containerName
 output identityId string = identity.outputs.identityId
 output identityClientId string = identity.outputs.clientId
+output identityPrincipalId string = identity.outputs.principalId
 output containerAppName string = 'ca-excalidraw-${nameSuffix}'
