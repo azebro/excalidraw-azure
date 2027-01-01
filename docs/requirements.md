@@ -26,6 +26,7 @@ The values below are examples, not a record of an existing deployment.
 | FR-6 | Optionally served on a custom domain over HTTPS (example: `draw.example.com`) | Default `*.azurecontainerapps.io` hostname works out of the box; custom domain uses free ACA-managed cert and can be added later |
 | FR-7 | Users can group their My drawings into personal workspaces | Flat, private to the user, at most 50; a drawing is in zero or one workspace. Drawings without one show under a virtual **Personal** group (no migration). Create, rename and delete workspaces (deleting asks whether to delete or keep the drawings); move drawings by menu, drag and drop or bulk selection; "New drawing here"; the editor shows `Workspace / Drawing` |
 | FR-8 | Users can browse, preview, and restore previous versions and recently deleted drawings in-app | Backed by Azure Blob versioning and 30-day soft delete (no separate database). Latest 50 versions with autosave-burst grouping, read-only visual preview, non-destructive restore (`If-Match` protected), open as copy, and lazy Trash restore into Personal |
+| FR-9 | Users' custom Excalidraw shape libraries sync across devices | Stored per user at `users/<oid>/library.json` (≤10 MiB, ≤5,000 items) with `If-Match` / `If-None-Match: *` conflict merging, `#addLibrary=` URL import sync, cross-tab Web Locks, shared-browser user-switch isolation, and sign-out local wipe |
 
 ## Non-functional requirements
 

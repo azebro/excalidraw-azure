@@ -85,10 +85,11 @@ they depend on changes:
   `appendScene`, `useCloudAutosave`, `CloudDrawingsTrigger`,
   `ActiveDrawingBanner`, `DrawingRow`, `BackupImportPreview`,
   `FileDropActionDialog`, `versionHistoryHelpers`, `VersionPreviewCanvas`,
-  `VersionHistoryView`, `TrashView`, `WorkspacesManager`, and
-  `CloudDrawingsDialog`), plus zero-dependency ZIP export/import in
-  `data/zipBackup.ts`, keeping `app-integration.patch` minimal. See
-  [My drawings](#my-drawings-per-user-cloud-library).
+  `VersionHistoryView`, `TrashView`, `cloudLibraryAdapter`,
+  `WorkspacesManager`, and `CloudDrawingsDialog`), plus zero-dependency
+  ZIP export/import in `data/zipBackup.ts` and pure library sync/merge
+  logic in `data/cloudLibrary.ts`, keeping `app-integration.patch`
+  minimal. See [My drawings](#my-drawings-per-user-cloud-library).
 
 ### Why one backend process for collab + storage
 
@@ -118,6 +119,7 @@ to it.
 | `files/<fileId>` | Legacy flat image path | Read fallback for rooms |
 | `users/<oid>/drawings/<id>` | **My drawings** (create, autosave, rename, delete) | Plain `.excalidraw` JSON (embedded images included); name in blob metadata; updates use `If-Match` |
 | `users/<oid>/workspaces.json` | **Workspaces** (create, rename, delete, move drawings) | One small JSON index per user: the workspaces plus a drawing → workspace map. Written with `If-Match` / `If-None-Match: *`; missing means "everything is in Personal" |
+| `users/<oid>/library.json` | **Shape library** (`useHandleLibrary` via `CloudLibraryAdapter`) | Plain Excalidraw `.excalidrawlib` v2 JSON (`libraryItems` array, ≤5,000 items, ≤10 MiB); written with `If-Match` / `If-None-Match: *`; missing means empty |
 
 Share-link, room and file payloads are **encrypted in the browser**. The
 key is only in the URL fragment (`#json=<id>,<key>` / `#room=<id>,<key>`)
@@ -134,6 +136,7 @@ Resource bounds (backend env vars):
 | `SCENE_LIMIT_BYTES` | 20 MiB | Max scene / room body (returns the JSON 413 the frontend expects) |
 | `FILE_LIMIT_BYTES` | 5 MiB | Max image body (the frontend caps images at ~4 MiB) |
 | `DRAWING_LIMIT_BYTES` | 32 MiB | Max My drawings body (images are embedded, so larger than a scene) |
+| `LIBRARY_LIMIT_BYTES` | 10 MiB | Max per-user shape library body (`library.json`, ≤5,000 items) |
 | `UPLOAD_BUDGET_BYTES` | 128 MiB in Azure | Total request bytes buffered at once; beyond that → `503 Retry-After` |
 | `WS_MAX_MESSAGE_BYTES` | 5 MiB | Max Socket.IO message |
 | room IDs / rooms per socket | ≤128 chars / ≤16 | Bounds relay memory |
@@ -168,9 +171,12 @@ top right, or from **Menu → My drawings**.
   out** flushes pending autosave edits (or prompts if edits cannot be
   saved or the canvas is unlinked), resets the in-memory canvas and title,
   and clears `excalidraw`, `excalidraw-state`,
-  `excalidraw-azure-active-drawing`, and `excalidraw-azure-pending-keepalive` from `localStorage` so a
-  subsequent user on a shared browser does not inherit the previous
-  user's drawing, then navigates to
+  `excalidraw-azure-active-drawing`, `excalidraw-azure-pending-keepalive`,
+  `excalidraw-azure-library-sync`, `excalidraw-azure-library-rev`, and
+  legacy `excalidraw-library` from `localStorage` plus the local IndexedDB
+  shape library so a subsequent user on a shared browser does not inherit
+  the previous user's drawing or shapes (while keeping the signed-out
+  user's cloud library intact on the server), then navigates to
   `/.auth/logout?post_logout_redirect_uri=/`. (Any cached image blobs in
   IndexedDB become unreferenced once the scene is cleared.)
 - **Open** loads a saved drawing into the canvas, in any browser where the
@@ -221,6 +227,20 @@ top right, or from **Menu → My drawings**.
   element IDs, group IDs, bindings, colliding file IDs, and fractional
   indices beside existing elements while preserving the active link) or
   **Replace canvas** (saving pending edits first when linked).
+- **Cloud-synced shape libraries:** `CloudLibraryAdapter` replaces
+  upstream `LibraryIndexedDBAdapter` in `useHandleLibrary` and removes
+  upstream `syncData`'s direct IDB overwrite so library sync has single
+  ownership. On load it verifies the signed-in user (wiping foreign local
+  IDB/legacy `excalidraw-library` data on shared browsers), reconciles any
+  `keepalive` unload flush via payload hash, merges first-sync libraries
+  by ID and origin-normalized content equivalence, and treats the server as
+  authoritative when clean (so remote deletions never resurrect). Local
+  edits persist to IDB immediately, track delta IDs + monotonic `seq`,
+  serialize cross-tab flushes with Web Locks (`navigator.locks`), resolve
+  `412` conflicts transparently by merging remote + local deltas (keeping
+  both tabs' additions and respecting explicit deletions), and trigger
+  immediate flushes for `#addLibrary=` URL imports. On sign-out, a
+  terminal guard wipes local IDB/metadata without overwriting the server.
 
 **Workspaces.** Drawings can be grouped into personal, flat workspaces
 (at most 50 per user). The list shows one collapsible group per workspace:
@@ -266,6 +286,8 @@ backend logs a warning); **never set it in Azure**.
 | Method & path | Purpose |
 |---|---|
 | `GET /me` | Current user (`id`, `name`) |
+| `GET /me/library` | Per-user shape library JSON + `ETag`, `X-Library-Updated-At` (`404` `"Library not found"` when empty) |
+| `PUT /me/library` | Validate (`libraryItems` array, ≤5,000 items) & save under `LIBRARY_LIMIT_BYTES` / `UploadBudget`; supports `If-Match` / `If-None-Match: *` → `412` on conflict |
 | `GET /me/drawings` | List (`id`, `name`, `updatedAt`, `size`, `workspaceId`), newest first |
 | `POST /me/drawings?name=[&workspaceId=]` | Create from a scene JSON body → `201` + `ETag`; unknown workspace → `404` |
 | `GET /me/drawings/<id>` | Scene JSON + `ETag`, `X-Drawing-Name` |

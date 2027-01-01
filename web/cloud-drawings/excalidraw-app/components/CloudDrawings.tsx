@@ -16,6 +16,10 @@ import {
   CloudDrawingsMenuItem,
   CloudDrawingsTrigger,
 } from "./cloud-drawings/CloudDrawingsTrigger";
+import {
+  CloudLibraryAdapter,
+  useCloudLibrarySync,
+} from "./cloud-drawings/cloudLibraryAdapter";
 import { FileDropActionDialog } from "./cloud-drawings/FileDropActionDialog";
 import { useCloudAutosave } from "./cloud-drawings/useCloudAutosave";
 
@@ -26,6 +30,7 @@ export {
   cloudIcon,
   CloudDrawingsMenuItem,
   CloudDrawingsTrigger,
+  CloudLibraryAdapter,
 };
 
 export const CloudDrawings = ({
@@ -37,6 +42,7 @@ export const CloudDrawings = ({
 }) => {
   const [isOpen, setOpen] = useAtom(cloudDrawingsDialogOpenAtom);
   const cloud = useCloudAutosave({ excalidrawAPI, isCollaborating });
+  useCloudLibrarySync(excalidrawAPI);
 
   return (
     <>

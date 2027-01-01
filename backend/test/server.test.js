@@ -567,6 +567,139 @@ test("drawings: users are isolated from each other", async () => {
   assert.equal((await fetch(url, { headers: as(ALICE) })).status, 200);
 });
 
+// --- per-user shape library ---------------------------------------------------
+
+const libItem = (id, name = `Item ${id}`) => ({
+  id,
+  name,
+  status: "published",
+  created: 1700000000000,
+  elements: [{ id: `el-${id}`, type: "rectangle", x: 0, y: 0, width: 100, height: 60 }],
+});
+const libraryPayload = (items) => JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: items });
+
+test("library: auth, 404, 405, create, get, If-None-Match, If-Match, empty, isolation", async () => {
+  await withServer(async (call) => {
+    assert.equal((await call(null, "GET", "/me/library")).status, 401);
+    assert.equal((await call(null, "PUT", "/me/library", libraryPayload([]))).status, 401);
+    assert.equal((await call(ALICE, "DELETE", "/me/library")).status, 405);
+
+    const missing = await call(ALICE, "GET", "/me/library");
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error, "Library not found");
+
+    // If-Match on missing blob -> 412 (both "*" and specific ETag).
+    const missingWild = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("a")]), { "if-match": "*" });
+    assert.equal(missingWild.status, 412);
+    assert.equal(missingWild.body.error, "Library was changed elsewhere");
+    const missingEtag = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("a")]), { "if-match": '"0xDEAD"' });
+    assert.equal(missingEtag.status, 412);
+
+    // If-None-Match: * creates; second If-None-Match: * -> 412.
+    const created = await call(ALICE, "PUT", "/me/library/", libraryPayload([libItem("a")]), { "if-none-match": "*" });
+    assert.equal(created.status, 200);
+    assert.equal(created.body.itemCount, 1);
+    assert.equal(created.headers.get("etag"), created.body.etag);
+
+    const race = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("b")]), { "if-none-match": "*" });
+    assert.equal(race.status, 412);
+    assert.equal(race.body.error, "Library was changed elsewhere");
+
+    // GET round-trips JSON + headers; trailing slash parity.
+    const fetched = await call(ALICE, "GET", "/me/library/");
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.headers.get("cache-control"), "no-store");
+    assert.equal(fetched.headers.get("etag"), created.body.etag);
+    assert.ok(fetched.headers.get("x-library-updated-at"));
+    assert.deepEqual(fetched.body, JSON.parse(libraryPayload([libItem("a")])));
+
+    // Bob is isolated; library.json never leaks into /me/drawings or /me/trash.
+    assert.equal((await call(BOB, "GET", "/me/library")).status, 404);
+    assert.deepEqual((await call(ALICE, "GET", "/me/drawings")).body.drawings, []);
+    assert.deepEqual((await call(ALICE, "GET", "/me/trash")).body.drawings, []);
+
+    // If-Match: stale -> 412, weak/unquoted -> 200, "*" -> 200, empty array -> 200.
+    const stale = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("b")]), { "if-match": '"0xOLD"' });
+    assert.equal(stale.status, 412);
+    assert.equal(stale.body.error, "Library was changed elsewhere");
+
+    const unquoted = created.body.etag.replace(/"/g, "");
+    const weakUpdate = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("a"), libItem("b")]), {
+      "if-match": `W/"${unquoted}"`,
+    });
+    assert.equal(weakUpdate.status, 200);
+    assert.equal(weakUpdate.body.itemCount, 2);
+
+    const wildUpdate = await call(ALICE, "PUT", "/me/library", libraryPayload([libItem("c")]), { "if-match": "*" });
+    assert.equal(wildUpdate.status, 200);
+
+    const emptyUpdate = await call(ALICE, "PUT", "/me/library", libraryPayload([]), {
+      "if-match": wildUpdate.body.etag,
+    });
+    assert.equal(emptyUpdate.status, 200);
+    assert.equal(emptyUpdate.body.itemCount, 0);
+    assert.deepEqual((await call(ALICE, "GET", "/me/library")).body.libraryItems, []);
+  });
+});
+
+test("library: validation, LIBRARY_LIMIT_BYTES (413), and UploadBudget (503)", async () => {
+  await withServer(async (call) => {
+    const badPayloads = [
+      "not json",
+      "[]",
+      JSON.stringify({}),
+      JSON.stringify({ libraryItems: "nope" }),
+      JSON.stringify({ libraryItems: [null] }),
+      JSON.stringify({ libraryItems: [{ id: "", elements: [] }] }),
+      JSON.stringify({ libraryItems: [{ id: "x".repeat(129), elements: [] }] }),
+      JSON.stringify({ libraryItems: [{ id: "a", elements: "nope" }] }),
+      JSON.stringify({ libraryItems: [{ id: "a", elements: [null] }] }),
+      JSON.stringify({ libraryItems: [{ id: "a", elements: [[]] }] }),
+      JSON.stringify({ libraryItems: Array.from({ length: 5001 }, (_, i) => ({ id: `i${i}`, elements: [] })) }),
+    ];
+    for (const body of badPayloads) {
+      const res = await call(ALICE, "PUT", "/me/library", body);
+      assert.equal(res.status, 400, `expected 400 for body=${body.slice(0, 60)}`);
+    }
+
+    // Header validation.
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/library", libraryPayload([]), { "if-match": "*", "if-none-match": "*" })).status,
+      400,
+    );
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/library", libraryPayload([]), { "if-none-match": '"abc"' })).status,
+      400,
+    );
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/library", libraryPayload([]), { "if-match": "   " })).status,
+      400,
+    );
+  });
+
+  // LIBRARY_LIMIT_BYTES -> 413 RequestTooLargeError.
+  await withServer(
+    async (call) => {
+      const big = libraryPayload([libItem("big", "x".repeat(300))]);
+      const res = await call(ALICE, "PUT", "/me/library", big);
+      assert.equal(res.status, 413);
+      assert.equal(res.body.error_class, "RequestTooLargeError");
+    },
+    { libraryLimitBytes: 150 },
+  );
+
+  // UploadBudget -> 503 + Retry-After: 2.
+  await withServer(
+    async (call) => {
+      const med = libraryPayload([libItem("med", "y".repeat(250))]);
+      const res = await call(ALICE, "PUT", "/me/library", med);
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "2");
+    },
+    { libraryLimitBytes: 1000, uploadBudgetBytes: 100 },
+  );
+});
+
 // --- version history & trash restore ------------------------------------------
 
 test("versions: list, cap at 50, read, restore preserves history and current name", async () => {

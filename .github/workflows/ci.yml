@@ -145,6 +145,7 @@ jobs:
           docker run --rm excalidraw-web:build yarn test:typecheck
           docker run --rm excalidraw-web:build ./node_modules/.bin/vitest run \
             excalidraw-app/data/zipBackup.test.ts \
+            excalidraw-app/data/cloudLibrary.test.ts \
             excalidraw-app/components/cloud-drawings/appendScene.test.ts \
             excalidraw-app/components/cloud-drawings/versionHistoryHelpers.test.ts
           docker run --rm excalidraw-web:build sh -ec '

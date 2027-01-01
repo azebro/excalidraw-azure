@@ -148,6 +148,40 @@ try {
   assert.equal((await call("DELETE", `/me/workspaces/${ws.id}?drawings=delete`)).status, 204);
   assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
   assert.deepEqual((await call("GET", "/me/workspaces")).body.workspaces, []);
+
+  // Per-user shape library: GET 404 -> If-None-Match: * -> 412 race -> If-Match -> empty -> no drawings/trash leak.
+  const libBody = (items) => JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: items });
+  const sampleItem = { id: "az-lib-1", status: "published", elements: [{ id: "e1", type: "rectangle" }] };
+  assert.equal((await fetch(`${base}/me/library`, { headers: who })).status, 404);
+  const libCreate = await fetch(`${base}/me/library`, {
+    method: "PUT",
+    headers: { ...who, "if-none-match": "*" },
+    body: libBody([sampleItem]),
+  });
+  assert.equal(libCreate.status, 200);
+  const lib1 = await libCreate.json();
+  assert.equal(
+    (await fetch(`${base}/me/library`, { method: "PUT", headers: { ...who, "if-none-match": "*" }, body: libBody([]) })).status,
+    412,
+  );
+  const libGet = await fetch(`${base}/me/library`, { headers: who });
+  assert.equal(libGet.status, 200);
+  assert.equal(unquote(libGet.headers.get("etag")), unquote(lib1.etag));
+  assert.deepEqual(await libGet.json(), JSON.parse(libBody([sampleItem])));
+  assert.equal(
+    (await fetch(`${base}/me/library`, { method: "PUT", headers: { ...who, "if-match": '"0xSTALE"' }, body: libBody([]) })).status,
+    412,
+  );
+  const libEmpty = await fetch(`${base}/me/library`, {
+    method: "PUT",
+    headers: { ...who, "if-match": lib1.etag },
+    body: libBody([]),
+  });
+  assert.equal(libEmpty.status, 200);
+  assert.deepEqual((await (await fetch(`${base}/me/library`, { headers: who })).json()).libraryItems, []);
+  assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
+  const trashIds = (await call("GET", "/me/trash")).body.drawings.map((x) => x.id);
+  assert.ok(!trashIds.includes("library.json"), "library.json must never appear in /me/trash");
   console.log("azurite integration: OK");
 } finally {
   await app.close();
