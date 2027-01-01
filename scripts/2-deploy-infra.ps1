@@ -32,6 +32,11 @@
 
 .PARAMETER PrebuiltImagePrefix
   Registry path prefix for prebuilt images (default: ghcr.io/azebro).
+
+.PARAMETER UseClientSecret
+  Use legacy Entra client-secret Easy Auth instead of passwordless Federated
+  Identity Credentials (MI-as-FIC). Pass -UseClientSecret:$false to migrate an
+  existing secret-based deployment to FIC.
 #>
 param(
     [string]$SubscriptionId = "",
@@ -46,7 +51,8 @@ param(
     [string]$ImageTag = "",
     [string]$WebImageDigest = "",
     [string]$BackendImageDigest = "",
-    [string]$PrebuiltImagePrefix = ""
+    [string]$PrebuiltImagePrefix = "",
+    [switch]$UseClientSecret
 )
 
 $ErrorActionPreference = "Stop"
@@ -91,8 +97,18 @@ if ([string]::IsNullOrWhiteSpace($SubscriptionId)) {
 
 $entra = Read-LocalJson (Join-Path $PSScriptRoot "entra-app.local.json")
 if (-not $entra) { throw "Missing scripts/entra-app.local.json - run ./1-register-entra-app.ps1 first." }
-if ([string]::IsNullOrWhiteSpace($entra.clientSecret)) {
-    throw "scripts/entra-app.local.json has no clientSecret (a previous run of ./1-register-entra-app.ps1 may not have finished). Rerun ./1-register-entra-app.ps1 first."
+$authConfig = Resolve-EntraAuthMode `
+    -UseClientSecret:$UseClientSecret `
+    -EntraState $entra `
+    -DeployState $state `
+    -BoundParams $PSBoundParameters
+if ($authConfig.authMode -ceq 'clientSecret' -and [string]::IsNullOrWhiteSpace($entra.clientSecret)) {
+    throw "scripts/entra-app.local.json has no clientSecret for clientSecret auth mode. Run ./1-register-entra-app.ps1 -SubscriptionId <id> -UseClientSecret (or omit -UseClientSecret for passwordless FIC)."
+}
+$targetAuthSecretName = if ($authConfig.useFederatedIdentityCredential) {
+    'override-use-mi-fic-assertion-client-id'
+} else {
+    'entra-client-secret'
 }
 $CustomDomain = Resolve-CustomDomainConfig `
     -CustomDomain $CustomDomain `
@@ -159,6 +175,60 @@ Save-State @{
     registryName        = $f.registryName.value
     storageAccountName  = $f.storageAccountName.value
     containerAppName    = $f.containerAppName.value
+}
+
+# Configure Entra Federated Identity Credential immediately after Stage 1
+# (before Stage 2 image builds) to fail fast on missing Entra permissions and
+# allow propagation time before the Container App starts.
+if ($authConfig.useFederatedIdentityCredential) {
+    Write-Host "`nEnsuring Entra Federated Identity Credential (MI-as-FIC)..." -ForegroundColor Cyan
+    $cloud = Invoke-Az cloud show --query "{name:name,loginEndpoint:endpoints.activeDirectory}" -o json | ConvertFrom-Json
+    $ficSpec = Resolve-FederatedCredentialSpec `
+        -NameSuffix $NameSuffix `
+        -TenantId $entra.tenantId `
+        -IdentityPrincipalId $f.identityPrincipalId.value `
+        -CloudName $cloud.name `
+        -LoginEndpoint $cloud.loginEndpoint
+
+    $ficListRaw = (Invoke-Az ad app federated-credential list --id $entra.appId -o json) | Out-String
+    if ($ficListRaw.Trim() -notmatch '^\[') {
+        throw "Unexpected 'az ad app federated-credential list' output (expected a JSON array): '$($ficListRaw.Trim())'"
+    }
+    $existingFics = @($ficListRaw | ConvertFrom-Json)
+    $ficPlan = Get-FederatedCredentialAction -Spec $ficSpec -ExistingCredentials $existingFics
+
+    if ($ficPlan.action -ceq 'noop') {
+        Write-Host "  FIC '$($ficPlan.existingName)' already matches UAMI principalId $($ficSpec.subject)." -ForegroundColor DarkGray
+    } else {
+        $ficFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-fic-$([guid]::NewGuid()).json"
+        Write-LocalJson -Path $ficFile -Object $ficPlan.payload
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            if ($ficPlan.action -ceq 'create') {
+                Write-Host "  Creating FIC '$($ficSpec.name)' (issuer=$($ficSpec.issuer), subject=$($ficSpec.subject))..." -ForegroundColor Cyan
+                $ficOut = @(& az ad app federated-credential create --id $entra.appId --parameters $ficFile 2>&1 | ForEach-Object { "$_" })
+            } else {
+                Write-Host "  Updating FIC '$($ficPlan.existingName)' (id=$($ficPlan.targetId))..." -ForegroundColor Cyan
+                $ficOut = @(& az ad app federated-credential update --id $entra.appId --federated-credential-id $ficPlan.targetId --parameters $ficFile 2>&1 | ForEach-Object { "$_" })
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw (Format-FederatedCredentialError -Action $ficPlan.action -AppId $entra.appId -RawError ($ficOut -join "`n"))
+            }
+        } finally {
+            Remove-Item -LiteralPath $ficFile -Force -ErrorAction SilentlyContinue
+        }
+
+        # Read back to confirm Entra persisted the exact case-sensitive spec.
+        $verifyRaw = (Invoke-Az ad app federated-credential list --id $entra.appId -o json) | Out-String
+        if ($verifyRaw.Trim() -notmatch '^\[') {
+            throw "Unexpected FIC read-back output (expected a JSON array): '$($verifyRaw.Trim())'"
+        }
+        $verifyPlan = Get-FederatedCredentialAction -Spec $ficSpec -ExistingCredentials @($verifyRaw | ConvertFrom-Json)
+        if ($verifyPlan.action -cne 'noop') {
+            throw "Entra FIC read-back did not match the desired spec (action='$($verifyPlan.action)')."
+        }
+        Write-Host "  FIC verified." -ForegroundColor DarkGray
+    }
 }
 
 # --- Stage 2: images -----------------------------------------------------------
@@ -243,27 +313,81 @@ if ($binding.certificateId) {
 } elseif ($binding.name) {
     Write-Host "Keeping hostname $($binding.name) (certificate not issued yet; run 3-configure-custom-domain.ps1)" -ForegroundColor Yellow
 }
-# The Entra client secret goes via a temp user-only parameters file, not argv.
+# Zero-downtime auth-mode switch: app.bicep deploys containerApp (and replaces
+# configuration.secrets) BEFORE updating child authConfig/current. If an
+# existing app currently references a different secret name, pre-add the target
+# secret while keeping the active secret intact, switch authConfig/current via
+# PUT (preserving all other fields), and then let app.bicep prune the old secret.
+$armEndpoint = (Invoke-Az cloud show --query endpoints.resourceManager -o tsv).TrimEnd('/')
+$authArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName/authConfigs/current?api-version=2025-07-01"
+if ($appState) {
+    $liveAuthRaw = (Invoke-Az rest --method GET --url $authArmUrl -o json) | Out-String
+    if ([string]::IsNullOrWhiteSpace($liveAuthRaw)) { throw 'Empty authConfig response; not redeploying without knowing the active secret reference.' }
+    if (-not [string]::IsNullOrWhiteSpace($liveAuthRaw)) {
+        $liveAuth = $liveAuthRaw | ConvertFrom-Json
+        $liveSecretName = if ($liveAuth.properties.identityProviders.azureActiveDirectory.registration.PSObject.Properties['clientSecretSettingName']) {
+            "$($liveAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName)"
+        } else { '' }
+        if ($liveSecretName -and $liveSecretName -cne $targetAuthSecretName) {
+            Write-Host "Transitioning live Easy Auth secret reference '$liveSecretName' -> '$targetAuthSecretName' without downtime..." -ForegroundColor Yellow
+            if ($authConfig.useFederatedIdentityCredential) {
+                # Non-secret UAMI clientId: adds the new secret while keeping the active secret intact.
+                Invoke-Az containerapp secret set -g $rg -n $appName --secrets "$targetAuthSecretName=$($f.identityClientId.value)" | Out-Null
+            } else {
+                # Switching back to clientSecret: pass via temp mode-600 JSON PATCH (never argv).
+                $appArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName`?api-version=2025-07-01"
+                $secretPatchFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-secret-patch-$([guid]::NewGuid()).json"
+                Write-LocalJson -Path $secretPatchFile -Object ([ordered]@{
+                    properties = [ordered]@{
+                        configuration = [ordered]@{
+                            secrets = @(
+                                [ordered]@{ name = 'override-use-mi-fic-assertion-client-id'; value = $f.identityClientId.value }
+                                [ordered]@{ name = 'entra-client-secret'; value = $entra.clientSecret }
+                            )
+                        }
+                    }
+                })
+                try {
+                    Invoke-Az rest --method PATCH --url $appArmUrl --headers "Content-Type=application/json" --body "@$secretPatchFile" | Out-Null
+                } finally {
+                    Remove-Item -LiteralPath $secretPatchFile -Force -ErrorAction SilentlyContinue
+                }
+            }
+            $liveAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName = $targetAuthSecretName
+            $authPutFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-auth-put-$([guid]::NewGuid()).json"
+            Write-LocalJson -Path $authPutFile -Object ([ordered]@{ properties = $liveAuth.properties })
+            try {
+                Invoke-Az rest --method PUT --url $authArmUrl --headers "Content-Type=application/json" --body "@$authPutFile" | Out-Null
+            } finally {
+                Remove-Item -LiteralPath $authPutFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# The Entra client secret (when in legacy clientSecret mode) goes via a temp
+# user-only parameters file, not argv.
 $paramsFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-app-$([guid]::NewGuid()).json"
 Write-LocalJson -Path $paramsFile -Object ([ordered]@{
     '$schema'      = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
     contentVersion = '1.0.0.0'
     parameters     = [ordered]@{
-        location              = @{ value = $Location }
-        containerAppName      = @{ value = $f.containerAppName.value }
-        environmentId         = @{ value = $f.environmentId.value }
-        registryLoginServer   = @{ value = $loginServer }
-        identityId            = @{ value = $f.identityId.value }
-        identityClientId      = @{ value = $f.identityClientId.value }
-        storageBlobEndpoint   = @{ value = $f.storageBlobEndpoint.value }
-        storageContainerName  = @{ value = $f.storageContainerName.value }
-        webImage              = @{ value = $webImage }
-        backendImage          = @{ value = $backendImage }
-        entraTenantId         = @{ value = $entra.tenantId }
-        entraClientId         = @{ value = $entra.appId }
-        entraClientSecret     = @{ value = $entra.clientSecret }
-        customDomainName      = @{ value = $binding.name }
-        customDomainCertificateId = @{ value = $binding.certificateId }
+        location                        = @{ value = $Location }
+        containerAppName                = @{ value = $f.containerAppName.value }
+        environmentId                   = @{ value = $f.environmentId.value }
+        registryLoginServer             = @{ value = $loginServer }
+        identityId                      = @{ value = $f.identityId.value }
+        identityClientId                = @{ value = $f.identityClientId.value }
+        storageBlobEndpoint             = @{ value = $f.storageBlobEndpoint.value }
+        storageContainerName            = @{ value = $f.storageContainerName.value }
+        webImage                        = @{ value = $webImage }
+        backendImage                    = @{ value = $backendImage }
+        entraTenantId                   = @{ value = $entra.tenantId }
+        entraClientId                   = @{ value = $entra.appId }
+        useFederatedIdentityCredential  = @{ value = $authConfig.useFederatedIdentityCredential }
+        entraClientSecret               = @{ value = $(if ($authConfig.useFederatedIdentityCredential) { '' } else { $entra.clientSecret }) }
+        customDomainName                = @{ value = $binding.name }
+        customDomainCertificateId       = @{ value = $binding.certificateId }
     }
 })
 try {
@@ -280,6 +404,7 @@ $a = $app.properties.outputs
 $savedDomainForState = $CustomDomain
 $stage3State = @{
     customDomain               = $CustomDomain
+    authMode                   = $authConfig.authMode
     defaultFqdn                = $a.defaultFqdn.value
     customDomainVerificationId = $a.customDomainVerificationId.value
     latestRevisionName         = $a.latestRevisionName.value
@@ -294,9 +419,11 @@ Save-State $stage3State
 
 # --- Allow sign-in on the default hostname too ---------------------------------
 # Lets you sign in via https://<app>.<env>.azurecontainerapps.io before (or
-# without) the custom domain. Merged into the existing redirect URIs.
+# without) the custom domain. Merged into the existing redirect URIs. Also
+# read passwordCredentials in the same Graph call for post-migration hints.
 $defaultCallback = "https://$($a.defaultFqdn.value)/.auth/login/aad/callback"
-$uris = @(Invoke-Az ad app show --id $entra.appId --query web.redirectUris -o json | ConvertFrom-Json | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$appInfo = Invoke-Az ad app show --id $entra.appId --query "{redirectUris:web.redirectUris,passwordCredentials:passwordCredentials}" -o json | ConvertFrom-Json
+$uris = @($appInfo.redirectUris | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 if ($uris -notcontains $defaultCallback) {
     Write-Host "Registering $defaultCallback on the Entra app..." -ForegroundColor Cyan
     Invoke-Az ad app update --id $entra.appId --web-redirect-uris @($uris + $defaultCallback) | Out-Null
@@ -377,10 +504,32 @@ if ($binding.name) {
 }
 Save-State @{ lastCustomDomainCheck = $(if (-not $CustomDomain) { 'Not configured' } elseif (-not $binding.name) { 'Not bound yet' } elseif (-not $domainOk) { 'FAILED' } elseif ($binding.certificateId) { 'OK' } else { 'Certificate pending' }) }
 
+# Verify post-deploy authConfig and managed identity attachment.
+$postAuth = Invoke-Az rest --method GET --url $authArmUrl -o json | ConvertFrom-Json
+$postSecretName = "$($postAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName)"
+if ($postSecretName -cne $targetAuthSecretName) {
+    throw "Post-deploy authConfig clientSecretSettingName is '$postSecretName', expected '$targetAuthSecretName'."
+}
+$postIdentity = Invoke-Az containerapp show -g $rg -n $appName --query "identity.userAssignedIdentities" -o json | ConvertFrom-Json
+if (-not $postIdentity -or -not ($postIdentity.PSObject.Properties.Name | Where-Object { $_ -ieq $f.identityId.value })) {
+    throw "Post-deploy check failed: user-assigned identity '$($f.identityId.value)' is not attached to $appName."
+}
+
 if ($healthy) {
-    Write-Host "`nDeployment complete and healthy (Easy Auth enforcing sign-in, storage reachable)." -ForegroundColor Green
+    Write-Host "`nDeployment complete and healthy (Easy Auth enforcing sign-in, authMode=$($authConfig.authMode), storage reachable)." -ForegroundColor Green
 } else {
     Write-Warning "Revision $rev did not become healthy. Inspect with:`n  az containerapp logs show -g $rg -n $appName --type system --tail 50`n  az containerapp logs show -g $rg -n $appName --container backend --tail 100`n  az containerapp revision show -g $rg -n $appName --revision $rev"
+}
+if ($authConfig.useFederatedIdentityCredential) {
+    Write-Host "Verify a fresh incognito/private browser sign-in to confirm MI-as-FIC token exchange (the automated health gate cannot exercise /.auth/login/aad/callback)." -ForegroundColor Cyan
+    $legacyPassCreds = if ($appInfo -and $appInfo.PSObject.Properties['passwordCredentials']) { @($appInfo.passwordCredentials) } else { @() }
+    $hasLocalSecret = -not [string]::IsNullOrWhiteSpace("$($entra.clientSecret)")
+    if ($legacyPassCreds.Count -gt 0 -or $hasLocalSecret) {
+        Write-Host ""
+        foreach ($line in (Format-LegacySecretCleanupHints -AppId $entra.appId -PasswordCredentials $legacyPassCreds -HasLocalSecret $hasLocalSecret)) {
+            Write-Host $line -ForegroundColor Yellow
+        }
+    }
 }
 Write-Host "Resource group:   $rg"
 Write-Host "Container App:    $appName  (revision $rev)"

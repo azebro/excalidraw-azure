@@ -37,7 +37,7 @@ The values below are examples, not a record of an existing deployment.
 | NFR-2 | Compute and data scale to zero when idle | `minReplicas: 0`; Blob Storage (pay per GB/op) |
 | NFR-3 | Low monthly cost | Target ≤ ~$10/mo at light usage; no Azure Front Door, no database server |
 | NFR-4 | Durability | Saved drawings must survive restarts / scale-to-zero / redeploys |
-| NFR-5 | Security | All endpoints behind Entra ID; TLS only; secrets never committed to git |
+| NFR-5 | Security | All endpoints behind Entra ID; TLS only; passwordless Easy Auth (MI-as-FIC) by default with zero rotating secrets; secrets (if using legacy `-UseClientSecret`) never committed to git |
 | NFR-6 | Repeatable deployment | Infrastructure as code (Bicep) + scripted steps |
 | NFR-7 | Cold-start tolerance | A ~10–30 s first-request delay after idle is acceptable |
 | NFR-8 | Operability | Logs in Log Analytics; simple, documented redeploy / rollback |

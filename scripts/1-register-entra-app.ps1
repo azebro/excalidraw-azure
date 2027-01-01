@@ -10,8 +10,9 @@
    - The appId is persisted in scripts/entra-app.local.json and reused on
      reruns (never picked by a fuzzy display-name match).
    - Redirect URIs are merged, not replaced.
-   - A client secret is only created on first run or with -RotateSecret,
-     and is APPENDED (existing secrets keep working until you remove them).
+   - By default, Easy Auth uses passwordless Federated Identity Credentials
+     (MI-as-FIC) and NO Entra client secret is created. Pass -UseClientSecret
+     (or -RotateSecret) only if you need the legacy client-secret fallback.
    - The enterprise app is set to "assignment required" and the signed-in
      user is assigned, so only explicitly assigned users/groups can sign in.
 
@@ -23,8 +24,13 @@
   Optional custom domain hostname (e.g. draw.example.com). Omit to deploy on
   the default *.azurecontainerapps.io hostname; pass later to add one.
 
+.PARAMETER UseClientSecret
+  Use a legacy rotating Entra client secret instead of passwordless Federated
+  Identity Credentials (MI-as-FIC). Pass -UseClientSecret:$false to migrate an
+  existing secret-based registration to FIC.
+
 .PARAMETER RotateSecret
-  Append a fresh client secret (use for yearly rotation, then redeploy).
+  Append a fresh client secret (implies legacy client-secret mode; then redeploy).
 
 .PARAMETER AdditionalUsers
   UPNs / object IDs of extra users to allow (they must exist in the tenant,
@@ -41,6 +47,7 @@ param(
     [string]$CustomDomain = "",
     [string]$DisplayName = "",
     [int]$SecretYears = 1,
+    [switch]$UseClientSecret,
     [switch]$RotateSecret,
     [string[]]$AdditionalUsers = @(),
     [string[]]$AdditionalGroups = @()
@@ -51,6 +58,15 @@ $ErrorActionPreference = "Stop"
 
 $localFile = Join-Path $PSScriptRoot "entra-app.local.json"
 $state = Read-LocalJson $localFile
+
+# Validate auth mode up-front before mutating Entra ID. Bare reruns inherit
+# the saved mode (legacy files with a clientSecret infer 'clientSecret').
+$authConfig = Resolve-EntraAuthMode `
+    -UseClientSecret:$UseClientSecret `
+    -RotateSecret:$RotateSecret `
+    -SecretYears $SecretYears `
+    -EntraState $state `
+    -BoundParams $PSBoundParameters
 
 if ($PSBoundParameters.ContainsKey('CustomDomain')) {
     $CustomDomain = Resolve-NormalizedCustomDomain -CustomDomain $CustomDomain -IsBound $true
@@ -158,13 +174,17 @@ Invoke-Az ad sp update --id $sp.id --set appRoleAssignmentRequired=true | Out-Nu
 
 # Persist appId/servicePrincipalId before appRoleAssignedTo mutations so a
 # later failure (e.g. Entra ID Free rejecting group assignment) never loses
-# the app registration and causes a duplicate app on retry.
+# the app registration and causes a duplicate app on retry. Preserve any
+# existing clientSecret until migration is verified.
+$existingSecret = if ($state -and $state.clientSecret) { $state.clientSecret } else { '' }
+$existingSecretExpiry = if ($state -and $state.clientSecretExpiry) { $state.clientSecretExpiry } else { '' }
 Write-LocalJson -Path $localFile -Object ([ordered]@{
     tenantId           = $account.tenantId
     appId              = $appId
     servicePrincipalId = $sp.id
-    clientSecret       = $(if ($state -and $state.clientSecret) { $state.clientSecret } else { '' })
-    clientSecretExpiry = $(if ($state -and $state.clientSecretExpiry) { $state.clientSecretExpiry } else { '' })
+    authMode           = $authConfig.authMode
+    clientSecret       = $existingSecret
+    clientSecretExpiry = $existingSecretExpiry
     redirectUri        = $redirectUri
     customDomain       = $CustomDomain
 })
@@ -221,21 +241,24 @@ foreach ($entry in $groupAssignments) {
     [void]$assignedSet.Add($entry.id)
 }
 
-# --- Client secret -----------------------------------------------------------------
-$secret = $state.clientSecret
-$secretExpiry = $state.clientSecretExpiry
-if (-not $secret -or $RotateSecret) {
-    Write-Host "Appending a new client secret (valid $SecretYears year(s))..." -ForegroundColor Cyan
-    $cred = Invoke-Az ad app credential reset --id $appId --append `
-        --display-name "aca-easyauth-$(Get-Date -Format yyyyMMdd)" --years $SecretYears -o json | ConvertFrom-Json
-    $secret = $cred.password
-    $secretExpiry = (Get-Date).AddYears($SecretYears).ToString('yyyy-MM-dd')
+# --- Credentials (passwordless FIC by default; optional client secret) ----------
+$secret = $existingSecret
+$secretExpiry = $existingSecretExpiry
+if ($authConfig.authMode -ceq 'clientSecret') {
+    if (-not $secret -or $RotateSecret) {
+        Write-Host "Appending a new client secret (valid $SecretYears year(s))..." -ForegroundColor Cyan
+        $cred = Invoke-Az ad app credential reset --id $appId --append `
+            --display-name "aca-easyauth-$(Get-Date -Format yyyyMMdd)" --years $SecretYears -o json | ConvertFrom-Json
+        $secret = $cred.password
+        $secretExpiry = (Get-Date).AddYears($SecretYears).ToString('yyyy-MM-dd')
+    }
 }
 
 Write-LocalJson -Path $localFile -Object ([ordered]@{
     tenantId           = $account.tenantId
     appId              = $appId
     servicePrincipalId = $sp.id
+    authMode           = $authConfig.authMode
     clientSecret       = $secret
     clientSecretExpiry = $secretExpiry
     redirectUri        = $redirectUri
@@ -246,5 +269,15 @@ $domainArg = if ($CustomDomain) { " -CustomDomain '$CustomDomain'" } else { "" }
 Write-Host "`nSaved to $localFile (gitignored, user-only ACL)." -ForegroundColor Green
 Write-Host "tenantId: $($account.tenantId)"
 Write-Host "appId:    $appId"
-Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId'$domainArg -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
-Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId'$domainArg" -ForegroundColor Green
+if ($authConfig.authMode -ceq 'fic') {
+    Write-Host "Auth mode: Federated Identity Credential (passwordless - zero Entra client secrets created)" -ForegroundColor Green
+    $existingPassCreds = if ($app -and $app.PSObject.Properties['passwordCredentials']) { @($app.passwordCredentials) } else { @() }
+    if ($existingPassCreds.Count -gt 0 -or $secret) {
+        Write-Host "`nLegacy secret(s) detected and kept for rollback. Do NOT delete them yet: run ./2-deploy-infra.ps1 -UseClientSecret:`$false first, verify a fresh incognito sign-in, then use the cleanup commands script 2 prints." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "Auth mode: clientSecret (legacy fallback)" -ForegroundColor Yellow
+    Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId'$domainArg -RotateSecret; ./2-deploy-infra.ps1 -UseClientSecret -SkipBuild" -ForegroundColor Yellow
+}
+$authArg = if ($authConfig.authMode -ceq 'clientSecret') { ' -UseClientSecret' } else { ' -UseClientSecret:$false' }
+Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId'$domainArg$authArg" -ForegroundColor Green

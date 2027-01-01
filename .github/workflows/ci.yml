@@ -98,10 +98,29 @@ jobs:
             assert.ok(JSON.stringify(acrPull).includes("7f951dda-4ed3-4680-a7ca-43fe172d538d"), "AcrPull role GUID missing");
             assert.ok(main.outputs.registryName.value.includes("deployRegistry"), "registryName output must be conditional on deployRegistry");
             assert.ok(main.outputs.registryLoginServer.value.includes("deployRegistry"), "registryLoginServer output must be conditional on deployRegistry");
+            assert.ok(main.outputs.identityPrincipalId, "identityPrincipalId output missing from main.bicep");
             const app = JSON.parse(fs.readFileSync("/tmp/app.json", "utf8"));
             assert.equal(app.parameters.registryLoginServer.defaultValue, "");
-            const ca = asList(app.resources).find((r) => r.type === "Microsoft.App/containerApps");
+            assert.equal(app.parameters.useFederatedIdentityCredential.type, "bool");
+            assert.equal(app.parameters.useFederatedIdentityCredential.defaultValue, true);
+            assert.equal(app.parameters.entraClientSecret.type, "securestring");
+            assert.equal(app.parameters.entraClientSecret.defaultValue, "");
+            assert.ok(!JSON.stringify(app.variables || {}).includes("entraClientSecret"), "entraClientSecret must not be stored in Bicep variables");
+            const appRes = asList(app.resources);
+            const ca = appRes.find((r) => r.type === "Microsoft.App/containerApps");
             assert.ok(JSON.stringify(ca.properties.configuration.registries).includes("registryLoginServer"), "registries must be conditional on registryLoginServer");
+            assert.ok(app.variables.authSecretName.includes("override-use-mi-fic-assertion-client-id"), "FIC sentinel secret name missing in authSecretName");
+            assert.ok(app.variables.authSecretName.includes("entra-client-secret"), "legacy secret name missing in authSecretName");
+            const secretsJson = JSON.stringify(ca.properties.configuration.secrets);
+            assert.ok(secretsJson.includes("authSecretName"), "secret name must reference authSecretName");
+            assert.ok(secretsJson.includes("identityClientId"), "FIC secret value must reference identityClientId");
+            const auth = appRes.find((r) => r.type === "Microsoft.App/containerApps/authConfigs");
+            assert.ok(auth, "authConfigs resource missing");
+            assert.equal(auth.properties.login.preserveUrlFragmentsForLogins, true, "preserveUrlFragmentsForLogins must stay true");
+            const aadRegistration = auth.properties.identityProviders.azureActiveDirectory.registration;
+            assert.ok(aadRegistration.clientId.includes("entraClientId") && !aadRegistration.clientId.includes("identityClientId"), "registration.clientId must reference entraClientId");
+            assert.ok(aadRegistration.openIdIssuer.includes("loginEndpoint"), "openIdIssuer must derive from environment().authentication.loginEndpoint");
+            assert.ok(aadRegistration.clientSecretSettingName.includes("authSecretName"), "clientSecretSettingName must reference authSecretName");
             console.log("Bicep structural assertions: OK");
           '
 

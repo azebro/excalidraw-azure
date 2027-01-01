@@ -110,16 +110,18 @@ Or run `./deploy-all.ps1 -SubscriptionId $subscriptionId` (omit
 setup, or pass `-CustomDomain $customDomain` to bind one now or later).
 `deploy-all.ps1` also forwards `-AdditionalUsers`, `-AdditionalGroups`,
 `-LocalDocker`, `-SkipBuild`, `-UsePrebuiltImages`, `-ImageTag`,
-`-WebImageDigest`, `-BackendImageDigest`, and `-PrebuiltImagePrefix`. The
+`-WebImageDigest`, `-BackendImageDigest`, `-PrebuiltImagePrefix`, and
+`-UseClientSecret`. The
 scripts work in PowerShell 7+ on Windows, Linux, and macOS (script 3 uses
 `Resolve-DnsName` on Windows and `dig` / `nslookup` on Linux/macOS). Script 1
 and `deploy-all` require `-SubscriptionId` explicitly on every run;
 `-CustomDomain` is optional. Script 2 can restore saved values for reruns; a
 fresh deployment (including `-NewDeployment`) requires `-SubscriptionId`.
-Switching between ACR and prebuilt GHCR modes requires `-NewDeployment`. State
-lives in gitignored `scripts/*.local.json` files (user-only ACL). The Entra
-client secret is the only secret, so keep a copy in a password manager. ACR
-build logs are saved to `scripts/logs/`.
+Switching between ACR and prebuilt GHCR modes requires `-NewDeployment`. State lives in gitignored `scripts/*.local.json` files (user-only ACL). By
+default, Easy Auth uses passwordless **Federated Identity Credentials
+(MI-as-FIC)** so there are **zero rotating secrets** in the stack. (Pass
+`-UseClientSecret` only if you need the legacy client-secret fallback; keep
+a copy in a password manager.) ACR build logs are saved to `scripts/logs/`.
 
 > **Group assignment note:** `-AdditionalGroups` accepts security-enabled
 > Entra group display names or object IDs and requires **Entra ID P1/P2**
@@ -156,7 +158,8 @@ build logs are saved to `scripts/logs/`.
 | Redeploy after code changes | `./2-deploy-infra.ps1` (ACR mode rebuilds; prebuilt mode upgrades with `-ImageTag vX.Y.Z`; keeps custom domain bound) |
 | Config-only redeploy | `./2-deploy-infra.ps1 -SkipBuild` |
 | Add a user or group | Invite guests in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -AdditionalUsers user@example.com` (or `-AdditionalGroups "Excalidraw Team"` on Entra ID P1/P2; direct members only) |
-| Rotate Entra secret (yearly; expiry in `entra-app.local.json`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
+| Migrate existing secret-based auth to passwordless FIC | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -UseClientSecret:$false; ./2-deploy-infra.ps1 -UseClientSecret:$false -SkipBuild` → verify fresh incognito sign-in → delete old credentials printed by script 2 |
+| Rotate legacy Entra secret (only if using `-UseClientSecret`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
 | Update Excalidraw | Bump `EXCALIDRAW_REF` in `web/Dockerfile`, run the local E2E, redeploy |
 | Logs | `az containerapp logs show -g rg-excalidraw -n <app> --container backend --follow`, or Log Analytics `ContainerAppConsoleLogs_CL` |
 | Restore a drawing | **My drawings → History** (previous versions with read-only preview) or **My drawings → Recently deleted** (deleted drawings). Backed by Azure Blob versioning and soft delete (at least 30 days). |

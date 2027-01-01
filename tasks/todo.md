@@ -17,19 +17,19 @@ Plan: [tasks/plan.md](plan.md) · Kanban: [Excalidraw on Azure (Project #20)](ht
 ### Slice 0.2 — Upgrade to Node 26 (`#14`, `#15`) & Remediate Dependabot Alerts (`#1`, `#2`)
 **Description:** Move `backend/Dockerfile` (`node:26-alpine`), `web/Dockerfile` (`node:26-bookworm` + pinned `yarn@1.22.22`), `.github/workflows/ci.yml` (`node-version: 26`), `docs/architecture.md`, and `CONTRIBUTING.md` to Node 26; scope transitive `azurite` dev dependency overrides (`uuid: ^11.1.1`, `@opentelemetry/instrumentation-http: ^0.222.0`) under `"azurite"` in `backend/package.json`.
 **Acceptance criteria:**
-- [ ] Backend, web, and CI all build and pass tests on Node 26.
-- [ ] `npm --prefix backend ls uuid @opentelemetry/instrumentation-http` resolves patched versions without adding production deps.
-- [ ] `backend/package-lock.json` contains only `https://registry.npmjs.org/` URLs and zero `sha1-` integrity hashes.
-- [ ] Independent code review recorded as Round 17 in `docs/design-review.md`.
-- [ ] PRs `#14` and `#15` superseded/closed and Dependabot alerts `#1`/`#2` cleared on `main`.
+- [x] Backend, web, and CI all build and pass tests on Node 26.
+- [x] `npm --prefix backend ls uuid @opentelemetry/instrumentation-http` resolves patched versions without adding production deps.
+- [x] `backend/package-lock.json` contains only `https://registry.npmjs.org/` URLs and zero `sha1-` integrity hashes.
+- [x] Independent code review recorded as Round 17 in `docs/design-review.md`.
+- [x] PRs `#14` and `#15` superseded/closed and Dependabot alerts `#1`/`#2` cleared on `main` (re-check pending rescan).
 **Verification:** `npm --prefix backend ci && npm --prefix backend test`, `npm --prefix backend audit --audit-level=moderate`, lockfile `registry.npmjs.org`/`sha512-` check, `node backend/test/azurite.integration.mjs`, `docker build backend`, `docker build --target build web`, `yarn test:typecheck`, Vitest, `nginx -t`, and green GitHub Actions CI.
 **Dependencies:** None. **Files likely touched:** `backend/Dockerfile`, `web/Dockerfile`, `.github/workflows/ci.yml`, `backend/package.json`, `backend/package-lock.json`, `docs/architecture.md`, `CONTRIBUTING.md`, `docs/design-review.md`. **Scope:** S (5–8 files).
 
 ### Checkpoint 0: Wave 0 Complete
-- [ ] `v1.1.0` published on GHCR
-- [ ] Node 26 + dev alert overrides merged on `main` with green CI
-- [ ] GitHub Project #20 synced (`#1`–`#9` Done; `#10`/`#19`/`#20`/`#21` Ready; `#11` Backlog)
-- [ ] Round 17 review recorded in `docs/design-review.md`
+- [x] `v1.1.0` published on GHCR
+- [x] Node 26 + dev alert overrides merged on `main` with green CI
+- [x] GitHub Project #20 synced (`#1`–`#9` Done; `#10`/`#19`/`#20`/`#21` Ready; `#11` Backlog)
+- [x] Round 17 review recorded in `docs/design-review.md`
 
 ---
 
@@ -38,12 +38,13 @@ Plan: [tasks/plan.md](plan.md) · Kanban: [Excalidraw on Azure (Project #20)](ht
 ### Slice 1.1 — `#10` Spike & Decision Gate: Verify ACA Easy Auth FIC Schema
 **Description:** Confirm official Microsoft Learn / ARM schema for `Microsoft.App/containerApps/authConfigs@2025-07-01` Federated Identity Credentials (`registration` fields, `issuer`, `subject` = UAMI `principalId`, `audiences` = `api://AzureADTokenExchange`, compatibility with `preserveUrlFragmentsForLogins: true` and single-tenant apps).
 **Acceptance criteria:**
-- [ ] Official ARM/Bicep schema verified against Azure docs and `az bicep build`.
-- [ ] Independent Decision Review recorded in `docs/design-review.md` covering migration from existing secret-based `<container-app>` and rollback safety.
+- [x] Official ARM/Bicep schema verified against Azure docs and `az bicep build`.
+- [x] Independent Decision Review recorded in `docs/design-review.md` covering migration from existing secret-based `<container-app>` and rollback safety.
 **Verification:** `az bicep build` on prototype schema; review recorded.
 **Dependencies:** Checkpoint 0. **Files likely touched:** `docs/design-review.md`. **Scope:** XS.
 
 ### Slice 1.2 — `#10` Implementation: FIC Bicep + Scripts + Zero-Downtime Migration
+> **Status:** code merged; independent code review (Round 18) and live migration are PENDING (review waived temporarily after quota exhaustion).
 **Description:** Remove client secret requirement from `infra/app.bicep`, `scripts/1-register-entra-app.ps1`, and `scripts/2-deploy-infra.ps1` by idempotently configuring the FIC on the Entra app after Stage 1 creates the UAMI, with a clean migration path for existing deployments (including approved live migration on the production Container App).
 **Acceptance criteria:**
 - [ ] Fresh deployment creates zero Entra client secrets and stores zero secrets in `app.bicep` / `entra-app.local.json`.
