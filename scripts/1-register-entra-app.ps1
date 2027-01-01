@@ -277,6 +277,7 @@ if ($authConfig.authMode -ceq 'fic') {
     }
 } else {
     Write-Host "Auth mode: clientSecret (legacy fallback)" -ForegroundColor Yellow
-    Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId'$domainArg -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild" -ForegroundColor Yellow
+    Write-Host "Secret expires: $secretExpiry  -> rotate with: ./1-register-entra-app.ps1 -SubscriptionId '$SubscriptionId'$domainArg -RotateSecret; ./2-deploy-infra.ps1 -UseClientSecret -SkipBuild" -ForegroundColor Yellow
 }
-Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId'$domainArg" -ForegroundColor Green
+$authArg = if ($authConfig.authMode -ceq 'clientSecret') { ' -UseClientSecret' } else { ' -UseClientSecret:$false' }
+Write-Host "`nNext: run ./2-deploy-infra.ps1 -SubscriptionId '$SubscriptionId'$domainArg$authArg" -ForegroundColor Green
