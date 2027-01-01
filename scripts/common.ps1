@@ -928,7 +928,8 @@ function Format-LegacySecretCleanupHints {
     }
     $creds = @($PasswordCredentials | Where-Object { $_ -and (Test-GuidString (& $getField $_ 'keyId')) })
     if ($creds.Count -gt 0) {
-        $lines += "After verifying a fresh incognito/private browser sign-in (and confirming callbacks work), delete the legacy Entra client secret(s):"
+        $lines += "After deploying FIC mode and verifying a fresh incognito/private browser sign-in (including callbacks), check each credential's consumers across all deployments and integrations. Delete only credentials retired by this migration and confirmed unused elsewhere."
+        $lines += "The commands below are candidates for review, not a list to run in full:"
         foreach ($c in $creds) {
             $keyId = & $getField $c 'keyId'
             $rawLabel = & $getField $c 'displayName'
