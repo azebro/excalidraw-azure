@@ -658,17 +658,20 @@ Decision review (before implementation, independent):
 | 10 | Low | Duplicate Graph reads and `keyId` validation for cleanup hints | ✅ Fixed: single `az ad app show`; `Format-LegacySecretCleanupHints` validates GUIDs |
 | 11 | Low | CI Bicep assertions and test matrix coverage | ✅ Fixed in `ci.yml` and `scripts/test-scripts.ps1` |
 
-Code review: **independent review waived by the user, pending.** Three attempts
-to run the independent `code-reviewer` subagent failed with `RESOURCE_EXHAUSTED`
-(quota, resets ~94h). This change was merged on the strength of the
-following, not of an independent review:
+Code review (independent review of merged PR `#27` / `89dd980`, closing pending #6):
 
-| # | Sev | Check | Status |
+| # | Sev | Finding | Status |
 |---|---|---|---|
-| 1 | — | `az bicep build` on all templates: zero stderr | ✅ |
-| 2 | — | CI Bicep structural assertions (run locally) | ✅ |
-| 3 | — | `scripts/test-scripts.ps1` run under real PowerShell 7 (container): 6 scripts parse, all helper assertions pass | ✅ |
-| 4 | — | Backend unit tests 48/48 | ✅ |
-| 5 | — | No deployment identifiers in tracked files | ✅ |
-| 6 | High | **Independent code review of the full #10 diff** | ⏳ Pending after quota reset; findings to be recorded here as a follow-up |
-| 7 | High | **Live migration of the production app and a fresh-incognito sign-in test** | ⏳ Not run; gated on the independent review and explicit user approval |
+| 1 | High | `scripts/2-deploy-infra.ps1`: rollback `PATCH` (`fic -> clientSecret`) is an async ARM LRO (`202`) not waited on before `PUT authConfig` and `app.bicep`, risking a race or `409 ContainerAppOperationInProgress` mid-rollback | ✅ Fixed: polls `GET $appArmUrl` until `properties.provisioningState` leaves `InProgress` and asserts `Succeeded` |
+| 2 | High | `scripts/2-deploy-infra.ps1`: `GET authConfigs/current` failed hard on HTTP 404 when a Container App exists without an `authConfig` yet; redundant whitespace branch | ✅ Fixed: uses `Invoke-AzRestWithOutput`, treats genuine `404`/`ResourceNotFound`/`NotFound` as absent `authConfig`, fails closed on all other errors, and removes redundant check |
+| 3 | Medium | `scripts/2-deploy-infra.ps1`: rollback `PATCH` replaced `configuration.secrets` with a hardcoded 2-secret list, risking deleting an unrecognized `$liveSecretName` | ✅ Fixed: fails closed unless `$liveSecretName -ceq 'override-use-mi-fic-assertion-client-id'` |
+| 4 | Medium | `scripts/2-deploy-infra.ps1`: single immediate FIC read-back could flake on Microsoft Graph eventual consistency | ✅ Fixed: retries up to 5 attempts with 2 s sleep |
+| 5 | Medium | `scripts/2-deploy-infra.ps1`: `$PSNativeCommandUseErrorActionPreference = $false` leaked at script scope | ✅ Fixed: moved into `Invoke-AzWithOutput` in `scripts/common.ps1` |
+| 6 | Medium | `scripts/1-register-entra-app.ps1`: mid-script checkpoint persisted new `authMode` before role assignments and secret creation succeeded | ✅ Fixed: preserves prior `$state.authMode` in checkpoint and writes `$authConfig.authMode` only at final `Write-LocalJson` |
+| 7 | Medium | `scripts/2-deploy-infra.ps1`: unguarded `.PSObject.Properties` dereference on `$liveAuth.properties...registration` | ✅ Fixed: uses PowerShell 7 null-conditional navigation (`?.`) |
+| 8 | Low | `scripts/1-register-entra-app.ps1`, `scripts/2-deploy-infra.ps1`: `@($null)` yields `.Count -eq 1` if Graph returns `"passwordCredentials": null` | ✅ Fixed: filters nulls with `Where-Object { $_ }` |
+| 9 | Low | `scripts/common.ps1`: `Resolve-FederatedCredentialSpec` did not lowercase `LoginEndpoint` or map `AzureChinaCloud` legacy `login.chinacloudapi.cn` to Entra v2 `login.partner.microsoftonline.cn` | ✅ Fixed |
+| 10 | Low | `docs/deployment.md`, `README.md`, `scripts/common.ps1`, `scripts/2-deploy-infra.ps1`, `scripts/test-scripts.ps1`: missing rollback steps, missing `-UseClientSecret` in README rotate row, unstripped `\r`/`\n` & unvalidated `$AppId` in cleanup hints, duplicate `az cloud show`, case-sensitive FIC `name` match, post-deploy secret pruning assertion, `[OutputType]` mismatch, and unit-test gaps | ✅ Fixed |
+| 10a | Critical | Re-review: `scripts/2-deploy-infra.ps1` `$liveAuth?.properties...` parsed `$liveAuth?` as an undefined variable in PowerShell (silently skipping the zero-downtime transition), and `?.` is not GA in PS 7.0 | ✅ Fixed: removed all `?.` usage, added PS 7.0-safe `Get-AuthConfigRegistration` helper and explicit property checks with unit tests |
+| 10b | Medium | Re-review: bare `404` regex could false-match correlation IDs on `GET authConfigs/current`, and `2>&1` warnings could break `ConvertFrom-Json` | ✅ Fixed: added `Test-ArmNotFoundError` helper (with negative correlation-ID tests) and passed `--only-show-errors` to `Invoke-AzRestWithOutput` |
+| 11 | High | **Live migration of the production app and a fresh-incognito sign-in test** | ⏳ Pending: execute after these review fixes are re-reviewed and merged |

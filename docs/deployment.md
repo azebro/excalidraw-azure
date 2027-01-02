@@ -154,6 +154,14 @@ migrate to FIC without downtime:
    commands printed by script 2, and clear `clientSecret` /
    `clientSecretExpiry` from `scripts/entra-app.local.json`.
 
+If the fresh incognito sign-in fails before you delete the old secret(s), roll
+back to client-secret mode with:
+
+```powershell
+./2-deploy-infra.ps1 -UseClientSecret -SkipBuild
+./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -UseClientSecret
+```
+
 ## Historical deployment lessons
 
 These describe previously encountered mechanisms and fixes, not current

@@ -159,7 +159,7 @@ a copy in a password manager.) ACR build logs are saved to `scripts/logs/`.
 | Config-only redeploy | `./2-deploy-infra.ps1 -SkipBuild` |
 | Add a user or group | Invite guests in the tenant → `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -AdditionalUsers user@example.com` (or `-AdditionalGroups "Excalidraw Team"` on Entra ID P1/P2; direct members only) |
 | Migrate existing secret-based auth to passwordless FIC | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -UseClientSecret:$false; ./2-deploy-infra.ps1 -UseClientSecret:$false -SkipBuild` → verify fresh incognito sign-in → delete old credentials printed by script 2 |
-| Rotate legacy Entra secret (only if using `-UseClientSecret`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -SkipBuild`, then delete the old credential in the app registration |
+| Rotate legacy Entra secret (only if using `-UseClientSecret`) | `./1-register-entra-app.ps1 -SubscriptionId $subscriptionId -CustomDomain $customDomain -RotateSecret; ./2-deploy-infra.ps1 -UseClientSecret -SkipBuild`, then delete the old credential in the app registration |
 | Update Excalidraw | Bump `EXCALIDRAW_REF` in `web/Dockerfile`, run the local E2E, redeploy |
 | Logs | `az containerapp logs show -g rg-excalidraw -n <app> --container backend --follow`, or Log Analytics `ContainerAppConsoleLogs_CL` |
 | Restore a drawing | **My drawings → History** (previous versions with read-only preview) or **My drawings → Recently deleted** (deleted drawings). Backed by Azure Blob versioning and soft delete (at least 30 days). |
