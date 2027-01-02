@@ -339,6 +339,12 @@ Assert-Equal $authRotate.authMode 'clientSecret' '-RotateSecret selects clientSe
 $authInheritFic = Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ authMode = 'fic' }) -DeployState ([pscustomobject]@{ authMode = 'fic' }) -BoundParams @{}
 Assert-Equal $authInheritFic.authMode 'fic' 'saved fic inherits fic'
 
+$authRollback = Resolve-EntraAuthMode -UseClientSecret -EntraState ([pscustomobject]@{ authMode = 'fic' }) -DeployState ([pscustomobject]@{ authMode = 'fic' }) -BoundParams @{ UseClientSecret = $true }
+Assert-Equal "$($authRollback.authMode)|$($authRollback.useFederatedIdentityCredential)" 'clientSecret|False' '-UseClientSecret rolls back saved fic to clientSecret'
+
+$authLegacyEmpty = Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ clientSecret = '' }) -BoundParams @{}
+Assert-Equal $authLegacyEmpty.authMode 'fic' 'legacy empty clientSecret defaults to fic'
+
 Assert-Throws {
     Resolve-EntraAuthMode -EntraState ([pscustomobject]@{ authMode = 'fic' }) -DeployState ([pscustomobject]@{ authMode = 'clientSecret' }) -BoundParams @{}
 } 'authMode differs' 'mismatched saved authMode rejected without explicit override'
@@ -370,9 +376,9 @@ Assert-Equal $wrapInherit.authMode 'clientSecret' 'PSBoundParameters inherits le
 # Resolve-FederatedCredentialSpec
 $tid = '11111111-2222-3333-4444-555555555555'
 $uamiPid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
-$ficPub = Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureCloud' -LoginEndpoint 'https://login.microsoftonline.com/'
+$ficPub = Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureCloud' -LoginEndpoint 'https://LOGIN.MicrosoftOnline.com/'
 Assert-Equal $ficPub.name 'aca-easyauth-uami-abc123' 'FIC name includes suffix'
-Assert-Equal $ficPub.issuer "https://login.microsoftonline.com/$tid/v2.0" 'FIC issuer trims trailing slash'
+Assert-Equal $ficPub.issuer "https://login.microsoftonline.com/$tid/v2.0" 'FIC issuer trims trailing slash and lowercases endpoint'
 Assert-Equal $ficPub.subject $uamiPid.ToLowerInvariant() 'FIC subject lowercased'
 Assert-ArrayEqual $ficPub.audiences @('api://AzureADTokenExchange') 'AzureCloud FIC audience'
 Assert-Equal (($ficPub | ConvertTo-Json -Compress) -match '"audiences":\["api://AzureADTokenExchange"\]') $true 'audiences serializes as JSON array'
@@ -381,6 +387,7 @@ $ficGov = Resolve-FederatedCredentialSpec -NameSuffix 'gov1' -TenantId $tid -Ide
 Assert-ArrayEqual $ficGov.audiences @('api://AzureADTokenExchangeUSGov') 'AzureUSGovernment FIC audience'
 $ficCn = Resolve-FederatedCredentialSpec -NameSuffix 'chn12345' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureChinaCloud' -LoginEndpoint 'https://login.chinacloudapi.cn'
 Assert-ArrayEqual $ficCn.audiences @('api://AzureADTokenExchangeChina') 'AzureChinaCloud FIC audience'
+Assert-Equal $ficCn.issuer "https://login.partner.microsoftonline.cn/$tid/v2.0" 'AzureChinaCloud maps legacy login.chinacloudapi.cn to Entra v2 issuer'
 
 Assert-Throws {
     Resolve-FederatedCredentialSpec -NameSuffix 'abc123' -TenantId $tid -IdentityPrincipalId $uamiPid -CloudName 'AzureGermanCloud'
@@ -419,18 +426,73 @@ $staleNameCred = [pscustomobject]@{ id = 'cred-4'; name = $ficPub.name; issuer =
 $staleNamePlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($staleNameCred)
 Assert-Equal "$($staleNamePlan.action)|$($staleNamePlan.targetId)|$($staleNamePlan.payload.Contains('name'))" 'update|cred-4|False' 'same name with stale subject triggers update without immutable name'
 
+$exactOtherName = [pscustomobject]@{ id = 'cred-1b'; name = 'legacy-name'; issuer = $ficPub.issuer; subject = $ficPub.subject; audiences = @('api://AzureADTokenExchange') }
+$noopOtherNamePlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($exactOtherName)
+Assert-Equal "$($noopOtherNamePlan.action)|$($noopOtherNamePlan.existingName)" 'noop|legacy-name' 'exact match under different name is noop'
+
+$nullAudCred = [pscustomobject]@{ id = 'cred-1c'; name = $ficPub.name; issuer = $ficPub.issuer; subject = $ficPub.subject; audiences = $null }
+$nullAudPlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($nullAudCred)
+Assert-Equal "$($nullAudPlan.action)|$($nullAudPlan.targetId)" 'update|cred-1c' 'null audiences triggers update'
+
+$multiAudCred = [pscustomobject]@{ id = 'cred-1d'; name = $ficPub.name; issuer = $ficPub.issuer; subject = $ficPub.subject; audiences = @('api://AzureADTokenExchange', 'api://extra') }
+$multiAudPlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($multiAudCred)
+Assert-Equal "$($multiAudPlan.action)|$($multiAudPlan.targetId)" 'update|cred-1d' 'multi-element audiences triggers update'
+
+$caseNameCred = [pscustomobject]@{ id = 'cred-4b'; name = $ficPub.name.ToUpperInvariant(); issuer = $ficPub.issuer; subject = '99999999-9999-9999-9999-999999999999'; audiences = @('api://AzureADTokenExchange') }
+$caseNamePlan = Get-FederatedCredentialAction -Spec $ficPub -ExistingCredentials @($caseNameCred)
+Assert-Equal "$($caseNamePlan.action)|$($caseNamePlan.targetId)|$($caseNamePlan.payload.Contains('name'))" 'update|cred-4b|False' 'case-insensitive name match triggers update without immutable name'
+
 # Format-LegacySecretCleanupHints & Format-FederatedCredentialError
 $hintLines = @(Format-LegacySecretCleanupHints -AppId $tid -PasswordCredentials @(
-    [pscustomobject]@{ keyId = '22222222-2222-2222-2222-222222222222'; displayName = $null; endDateTime = '2027-10-20T00:00:00Z' },
+    [pscustomobject]@{ keyId = '22222222-2222-2222-2222-222222222222'; displayName = $null; endDateTime = "2027-10-20T00:00:00Z`nrm -rf /" },
+    [pscustomobject]@{ keyId = '33333333-3333-3333-3333-333333333333'; displayName = "line1`r`nline2"; endDateTime = '2027-10-21T00:00:00Z' },
     [pscustomobject]@{ keyId = 'not-a-guid'; displayName = 'skip-me' }
 ) -HasLocalSecret $true)
-Assert-Equal (($hintLines -join "`n") -match '22222222-2222-2222-2222-222222222222') $true 'cleanup hint includes valid keyId'
-Assert-Equal (($hintLines -join "`n") -match 'not-a-guid') $false 'cleanup hint skips invalid keyId'
-Assert-Equal (($hintLines -join "`n") -match '\(unnamed\)') $true 'cleanup hint tolerates null displayName'
-Assert-Equal (($hintLines -join "`n") -match 'entra-app\.local\.json') $true 'cleanup hint mentions local secret cleanup'
+$hintText = $hintLines -join "`n"
+Assert-Equal ($hintText -match '22222222-2222-2222-2222-222222222222') $true 'cleanup hint includes valid keyId'
+Assert-Equal ($hintText -match 'not-a-guid') $false 'cleanup hint skips invalid keyId'
+Assert-Equal ($hintText -match '\(unnamed\)') $true 'cleanup hint tolerates null displayName'
+Assert-Equal ($hintText -match 'entra-app\.local\.json') $true 'cleanup hint mentions local secret cleanup'
+Assert-Equal ($hintLines.Count -eq 5) $true 'cleanup hint strips newlines from displayName and endDateTime'
+
+$localOnlyHints = @(Format-LegacySecretCleanupHints -AppId $tid -PasswordCredentials @() -HasLocalSecret $true)
+Assert-Equal ($localOnlyHints.Count -eq 1 -and $localOnlyHints[0] -match 'entra-app\.local\.json') $true 'empty credentials with local secret prints local cleanup hint only'
+Assert-Throws {
+    Format-LegacySecretCleanupHints -AppId 'not-a-guid' -PasswordCredentials @() -HasLocalSecret $true
+} 'Invalid AppId' 'invalid AppId rejected in cleanup hints'
 
 $ficErr = Format-FederatedCredentialError -Action 'create' -AppId $tid -RawError 'Insufficient privileges'
 Assert-Equal ($ficErr -match '20 federated identity credentials' -and $ficErr -match '-UseClientSecret') $true 'FIC error includes quota and fallback guidance'
+
+# Get-AuthConfigRegistration (PS 7.0-safe, avoids null-conditional variable-name trap)
+$populatedAuth = [pscustomobject]@{
+    properties = [pscustomobject]@{
+        identityProviders = [pscustomobject]@{
+            azureActiveDirectory = [pscustomobject]@{
+                registration = [pscustomobject]@{ clientSecretSettingName = 'entra-client-secret' }
+            }
+        }
+    }
+}
+$foundReg = Get-AuthConfigRegistration -AuthConfig $populatedAuth
+Assert-Equal ($null -ne $foundReg -and $foundReg.clientSecretSettingName -ceq 'entra-client-secret') $true 'Get-AuthConfigRegistration returns populated registration'
+Assert-Equal (Get-AuthConfigRegistration -AuthConfig $null) $null 'Get-AuthConfigRegistration returns null for null input'
+Assert-Equal (Get-AuthConfigRegistration -AuthConfig ([pscustomobject]@{})) $null 'Get-AuthConfigRegistration returns null for empty object'
+Assert-Equal (Get-AuthConfigRegistration -AuthConfig ([pscustomobject]@{ properties = [pscustomobject]@{} })) $null 'Get-AuthConfigRegistration returns null when identityProviders missing'
+Assert-Equal (Get-AuthConfigRegistration -AuthConfig ([pscustomobject]@{ properties = [pscustomobject]@{ identityProviders = [pscustomobject]@{} } })) $null 'Get-AuthConfigRegistration returns null when azureActiveDirectory missing'
+Assert-Equal (Get-AuthConfigRegistration -AuthConfig ([pscustomobject]@{ properties = [pscustomobject]@{ identityProviders = [pscustomobject]@{ azureActiveDirectory = [pscustomobject]@{} } } })) $null 'Get-AuthConfigRegistration returns null when registration missing'
+
+# Test-ArmNotFoundError
+Assert-Equal (Test-ArmNotFoundError 'ResourceNotFound: The Resource was not found.') $true 'matches ResourceNotFound'
+Assert-Equal (Test-ArmNotFoundError 'ParentResourceNotFound') $true 'matches ParentResourceNotFound'
+Assert-Equal (Test-ArmNotFoundError 'ERROR: Not Found') $true 'matches Not Found'
+Assert-Equal (Test-ArmNotFoundError 'ERROR: NotFound') $true 'matches NotFound'
+Assert-Equal (Test-ArmNotFoundError 'HTTP 404 from ARM') $true 'matches HTTP 404'
+Assert-Equal (Test-ArmNotFoundError '{"status": 404}') $true 'matches JSON status 404'
+Assert-Equal (Test-ArmNotFoundError '404 Client Error: Not Found') $true 'matches 404 Client Error'
+Assert-Equal (Test-ArmNotFoundError '') $false 'empty error is not 404'
+Assert-Equal (Test-ArmNotFoundError 'Forbidden (correlation 12340499)') $false '403 with 404 in correlation ID is not 404'
+Assert-Equal (Test-ArmNotFoundError 'InternalServerError id=404123') $false '500 with 404 in id is not 404'
 
 # Write-LocalJson deep serialization + restrictive file mode.
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-script-test-$([guid]::NewGuid())"

@@ -253,6 +253,17 @@ function Invoke-AzRestWithOutput {
     }
 }
 
+function Invoke-AzWithOutput {
+    # Runs `az` while capturing both stdout and stderr without leaking
+    # $PSNativeCommandUseErrorActionPreference to the caller's scope.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $out = @(& az @args 2>&1 | ForEach-Object { "$_" })
+    return @{
+        exitCode = $LASTEXITCODE
+        output   = ($out -join "`n").Trim()
+    }
+}
+
 function Format-ODataStringLiteral {
     [CmdletBinding()]
     [OutputType([string])]
@@ -676,7 +687,7 @@ function Resolve-EntraAuthMode {
       never silently switched to FIC or stripped of their local secret.
     #>
     [CmdletBinding()]
-    [OutputType([hashtable])]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
     param(
         [switch]$UseClientSecret,
         [switch]$RotateSecret,
@@ -787,7 +798,10 @@ function Resolve-FederatedCredentialSpec {
         }
     }
 
-    $endpoint = $LoginEndpoint.Trim().TrimEnd('/')
+    $endpoint = $LoginEndpoint.Trim().TrimEnd('/').ToLowerInvariant()
+    if ($CloudName.Trim() -ceq 'AzureChinaCloud' -and $endpoint -ceq 'https://login.chinacloudapi.cn') {
+        $endpoint = 'https://login.partner.microsoftonline.cn'
+    }
     if ($endpoint -notmatch '^https://[^/\s]+\z') {
         throw "Invalid LoginEndpoint '$LoginEndpoint'. Expected an HTTPS base URL such as 'https://login.microsoftonline.com'."
     }
@@ -873,9 +887,9 @@ function Get-FederatedCredentialAction {
         }
     }
 
-    # 3. Existing credential with same name (e.g. recreated UAMI) -> update in place.
+    # 3. Existing credential with same name (case-insensitive; e.g. recreated UAMI) -> update in place.
     foreach ($cred in $list) {
-        if ("$($cred.name)" -ceq "$($Spec.name)") {
+        if ("$($cred.name)" -ieq "$($Spec.name)") {
             return @{
                 action       = 'update'
                 targetId     = "$($cred.id)"
@@ -914,6 +928,10 @@ function Format-LegacySecretCleanupHints {
         [bool]$HasLocalSecret = $false
     )
 
+    if (-not (Test-GuidString $AppId)) {
+        throw "Invalid AppId '$AppId'. Expected a GUID."
+    }
+
     $lines = @()
     $getField = {
         param($Obj, [string]$Name)
@@ -932,9 +950,9 @@ function Format-LegacySecretCleanupHints {
         $lines += "The commands below are candidates for review, not a list to run in full:"
         foreach ($c in $creds) {
             $keyId = & $getField $c 'keyId'
-            $rawLabel = & $getField $c 'displayName'
+            $rawLabel = ((& $getField $c 'displayName') -replace '[\r\n]+', ' ').Trim()
             $label = if ([string]::IsNullOrWhiteSpace($rawLabel)) { '(unnamed)' } else { $rawLabel }
-            $rawExp = & $getField $c 'endDateTime'
+            $rawExp = ((& $getField $c 'endDateTime') -replace '[\r\n]+', ' ').Trim()
             $exp = if (-not [string]::IsNullOrWhiteSpace($rawExp)) { " (expires $rawExp)" } else { '' }
             $lines += "  az ad app credential delete --id $AppId --key-id $keyId   # $label$exp"
         }
@@ -958,4 +976,30 @@ function Format-FederatedCredentialError {
         "Check that the signed-in account is an Owner of the app registration or holds Application Administrator / Cloud Application Administrator, " +
         "and that the app has not exceeded Entra's limit of 20 federated identity credentials per application. " +
         "To fall back temporarily to a rotating client secret, rerun with -UseClientSecret."
+}
+
+function Get-AuthConfigRegistration {
+    [CmdletBinding()]
+    param([AllowNull()]$AuthConfig)
+    if ($null -eq $AuthConfig) { return $null }
+    $propsProp = $AuthConfig.PSObject.Properties['properties']
+    $props = if ($propsProp) { $propsProp.Value } else { $null }
+    if ($null -eq $props) { return $null }
+    $idpProp = $props.PSObject.Properties['identityProviders']
+    $idp = if ($idpProp) { $idpProp.Value } else { $null }
+    if ($null -eq $idp) { return $null }
+    $aadProp = $idp.PSObject.Properties['azureActiveDirectory']
+    $aad = if ($aadProp) { $aadProp.Value } else { $null }
+    if ($null -eq $aad) { return $null }
+    $regProp = $aad.PSObject.Properties['registration']
+    if ($regProp) { return $regProp.Value }
+    return $null
+}
+
+function Test-ArmNotFoundError {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()][AllowEmptyString()][string]$ErrorOutput = '')
+    if ([string]::IsNullOrWhiteSpace($ErrorOutput)) { return $false }
+    return ($ErrorOutput -match '(?i)(ResourceNotFound|ParentResourceNotFound|\bNot\s*Found\b|\bHTTP\s+404\b|\bstatus(?:\s*code)?"?\s*[:=]\s*404\b|\b404\s+Client\s+Error\b)')
 }

@@ -175,19 +175,22 @@ Invoke-Az ad sp update --id $sp.id --set appRoleAssignmentRequired=true | Out-Nu
 # Persist appId/servicePrincipalId before appRoleAssignedTo mutations so a
 # later failure (e.g. Entra ID Free rejecting group assignment) never loses
 # the app registration and causes a duplicate app on retry. Preserve any
-# existing clientSecret until migration is verified.
+# existing authMode and clientSecret until assignments/credentials succeed.
 $existingSecret = if ($state -and $state.clientSecret) { $state.clientSecret } else { '' }
 $existingSecretExpiry = if ($state -and $state.clientSecretExpiry) { $state.clientSecretExpiry } else { '' }
-Write-LocalJson -Path $localFile -Object ([ordered]@{
+$checkpoint = [ordered]@{
     tenantId           = $account.tenantId
     appId              = $appId
     servicePrincipalId = $sp.id
-    authMode           = $authConfig.authMode
     clientSecret       = $existingSecret
     clientSecretExpiry = $existingSecretExpiry
     redirectUri        = $redirectUri
     customDomain       = $CustomDomain
-})
+}
+if ($state -and $state.PSObject.Properties['authMode'] -and -not [string]::IsNullOrWhiteSpace("$($state.authMode)")) {
+    $checkpoint.authMode = "$($state.authMode)"
+}
+Write-LocalJson -Path $localFile -Object $checkpoint
 
 $defaultRoleId = '00000000-0000-0000-0000-000000000000'
 $assignedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -271,7 +274,7 @@ Write-Host "tenantId: $($account.tenantId)"
 Write-Host "appId:    $appId"
 if ($authConfig.authMode -ceq 'fic') {
     Write-Host "Auth mode: Federated Identity Credential (passwordless - zero Entra client secrets created)" -ForegroundColor Green
-    $existingPassCreds = if ($app -and $app.PSObject.Properties['passwordCredentials']) { @($app.passwordCredentials) } else { @() }
+    $existingPassCreds = if ($app -and $app.PSObject.Properties['passwordCredentials']) { @($app.passwordCredentials | Where-Object { $_ }) } else { @() }
     if ($existingPassCreds.Count -gt 0 -or $secret) {
         Write-Host "`nLegacy secret(s) detected and kept for rollback. Do NOT delete them yet: run ./2-deploy-infra.ps1 -UseClientSecret:`$false first, verify a fresh incognito sign-in, then use the cleanup commands script 2 prints." -ForegroundColor Yellow
     }

@@ -177,12 +177,14 @@ Save-State @{
     containerAppName    = $f.containerAppName.value
 }
 
+$cloud = Invoke-Az cloud show --query "{name:name,loginEndpoint:endpoints.activeDirectory,armEndpoint:endpoints.resourceManager}" -o json | ConvertFrom-Json
+$armEndpoint = "$($cloud.armEndpoint)".TrimEnd('/')
+
 # Configure Entra Federated Identity Credential immediately after Stage 1
 # (before Stage 2 image builds) to fail fast on missing Entra permissions and
 # allow propagation time before the Container App starts.
 if ($authConfig.useFederatedIdentityCredential) {
     Write-Host "`nEnsuring Entra Federated Identity Credential (MI-as-FIC)..." -ForegroundColor Cyan
-    $cloud = Invoke-Az cloud show --query "{name:name,loginEndpoint:endpoints.activeDirectory}" -o json | ConvertFrom-Json
     $ficSpec = Resolve-FederatedCredentialSpec `
         -NameSuffix $NameSuffix `
         -TenantId $entra.tenantId `
@@ -203,29 +205,33 @@ if ($authConfig.useFederatedIdentityCredential) {
         $ficFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-fic-$([guid]::NewGuid()).json"
         Write-LocalJson -Path $ficFile -Object $ficPlan.payload
         try {
-            $PSNativeCommandUseErrorActionPreference = $false
             if ($ficPlan.action -ceq 'create') {
                 Write-Host "  Creating FIC '$($ficSpec.name)' (issuer=$($ficSpec.issuer), subject=$($ficSpec.subject))..." -ForegroundColor Cyan
-                $ficOut = @(& az ad app federated-credential create --id $entra.appId --parameters $ficFile 2>&1 | ForEach-Object { "$_" })
+                $ficRes = Invoke-AzWithOutput ad app federated-credential create --id $entra.appId --parameters $ficFile
             } else {
                 Write-Host "  Updating FIC '$($ficPlan.existingName)' (id=$($ficPlan.targetId))..." -ForegroundColor Cyan
-                $ficOut = @(& az ad app federated-credential update --id $entra.appId --federated-credential-id $ficPlan.targetId --parameters $ficFile 2>&1 | ForEach-Object { "$_" })
+                $ficRes = Invoke-AzWithOutput ad app federated-credential update --id $entra.appId --federated-credential-id $ficPlan.targetId --parameters $ficFile
             }
-            if ($LASTEXITCODE -ne 0) {
-                throw (Format-FederatedCredentialError -Action $ficPlan.action -AppId $entra.appId -RawError ($ficOut -join "`n"))
+            if ($ficRes.exitCode -ne 0) {
+                throw (Format-FederatedCredentialError -Action $ficPlan.action -AppId $entra.appId -RawError $ficRes.output)
             }
         } finally {
             Remove-Item -LiteralPath $ficFile -Force -ErrorAction SilentlyContinue
         }
 
-        # Read back to confirm Entra persisted the exact case-sensitive spec.
-        $verifyRaw = (Invoke-Az ad app federated-credential list --id $entra.appId -o json) | Out-String
-        if ($verifyRaw.Trim() -notmatch '^\[') {
-            throw "Unexpected FIC read-back output (expected a JSON array): '$($verifyRaw.Trim())'"
+        # Read back with short retries to allow Microsoft Graph replication.
+        $verifyPlan = $null
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            $verifyRaw = (Invoke-Az ad app federated-credential list --id $entra.appId -o json) | Out-String
+            if ($verifyRaw.Trim() -notmatch '^\[') {
+                throw "Unexpected FIC read-back output (expected a JSON array): '$($verifyRaw.Trim())'"
+            }
+            $verifyPlan = Get-FederatedCredentialAction -Spec $ficSpec -ExistingCredentials @($verifyRaw | ConvertFrom-Json)
+            if ($verifyPlan.action -ceq 'noop') { break }
+            if ($attempt -lt 5) { Start-Sleep -Seconds 2 }
         }
-        $verifyPlan = Get-FederatedCredentialAction -Spec $ficSpec -ExistingCredentials @($verifyRaw | ConvertFrom-Json)
         if ($verifyPlan.action -cne 'noop') {
-            throw "Entra FIC read-back did not match the desired spec (action='$($verifyPlan.action)')."
+            throw "Entra FIC read-back did not match the desired spec after 5 attempts (action='$($verifyPlan.action)')."
         }
         Write-Host "  FIC verified." -ForegroundColor DarkGray
     }
@@ -318,49 +324,73 @@ if ($binding.certificateId) {
 # existing app currently references a different secret name, pre-add the target
 # secret while keeping the active secret intact, switch authConfig/current via
 # PUT (preserving all other fields), and then let app.bicep prune the old secret.
-$armEndpoint = (Invoke-Az cloud show --query endpoints.resourceManager -o tsv).TrimEnd('/')
 $authArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName/authConfigs/current?api-version=2025-07-01"
 if ($appState) {
-    $liveAuthRaw = (Invoke-Az rest --method GET --url $authArmUrl -o json) | Out-String
-    if ([string]::IsNullOrWhiteSpace($liveAuthRaw)) { throw 'Empty authConfig response; not redeploying without knowing the active secret reference.' }
-    if (-not [string]::IsNullOrWhiteSpace($liveAuthRaw)) {
-        $liveAuth = $liveAuthRaw | ConvertFrom-Json
-        $liveSecretName = if ($liveAuth.properties.identityProviders.azureActiveDirectory.registration.PSObject.Properties['clientSecretSettingName']) {
-            "$($liveAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName)"
-        } else { '' }
-        if ($liveSecretName -and $liveSecretName -cne $targetAuthSecretName) {
-            Write-Host "Transitioning live Easy Auth secret reference '$liveSecretName' -> '$targetAuthSecretName' without downtime..." -ForegroundColor Yellow
-            if ($authConfig.useFederatedIdentityCredential) {
-                # Non-secret UAMI clientId: adds the new secret while keeping the active secret intact.
-                Invoke-Az containerapp secret set -g $rg -n $appName --secrets "$targetAuthSecretName=$($f.identityClientId.value)" | Out-Null
-            } else {
-                # Switching back to clientSecret: pass via temp mode-600 JSON PATCH (never argv).
-                $appArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName`?api-version=2025-07-01"
-                $secretPatchFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-secret-patch-$([guid]::NewGuid()).json"
-                Write-LocalJson -Path $secretPatchFile -Object ([ordered]@{
-                    properties = [ordered]@{
-                        configuration = [ordered]@{
-                            secrets = @(
-                                [ordered]@{ name = 'override-use-mi-fic-assertion-client-id'; value = $f.identityClientId.value }
-                                [ordered]@{ name = 'entra-client-secret'; value = $entra.clientSecret }
-                            )
-                        }
+    $liveAuthRes = Invoke-AzRestWithOutput --only-show-errors --method GET --url $authArmUrl -o json
+    $liveAuth = $null
+    if ($liveAuthRes.exitCode -ne 0) {
+        if (Test-ArmNotFoundError $liveAuthRes.output) {
+            Write-Host "  No existing authConfig found on $appName; proceeding straight to app.bicep." -ForegroundColor DarkGray
+        } else {
+            throw "Failed to read live authConfig for ${appName}: $($liveAuthRes.output)"
+        }
+    } elseif ([string]::IsNullOrWhiteSpace($liveAuthRes.output)) {
+        throw 'Empty authConfig response; not redeploying without knowing the active secret reference.'
+    } else {
+        $liveAuth = $liveAuthRes.output | ConvertFrom-Json
+    }
+
+    $aadReg = Get-AuthConfigRegistration -AuthConfig $liveAuth
+    $liveSecretName = if ($aadReg -and $aadReg.PSObject.Properties['clientSecretSettingName']) {
+        "$($aadReg.clientSecretSettingName)"
+    } else { '' }
+    if ($liveSecretName -and $liveSecretName -cne $targetAuthSecretName) {
+        Write-Host "Transitioning live Easy Auth secret reference '$liveSecretName' -> '$targetAuthSecretName' without downtime..." -ForegroundColor Yellow
+        if ($authConfig.useFederatedIdentityCredential) {
+            # Non-secret UAMI clientId: adds the new secret while keeping the active secret intact.
+            Invoke-Az containerapp secret set -g $rg -n $appName --secrets "$targetAuthSecretName=$($f.identityClientId.value)" | Out-Null
+        } else {
+            if ($liveSecretName -cne 'override-use-mi-fic-assertion-client-id') {
+                throw "Refusing to replace Container App secrets during rollback while active authConfig references unexpected secret '$liveSecretName'."
+            }
+            # Switching back to clientSecret: pass via temp mode-600 JSON PATCH (never argv).
+            $appArmUrl = "$armEndpoint/subscriptions/$SubscriptionId/resourceGroups/$rg/providers/Microsoft.App/containerApps/$appName`?api-version=2025-07-01"
+            $secretPatchFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-secret-patch-$([guid]::NewGuid()).json"
+            Write-LocalJson -Path $secretPatchFile -Object ([ordered]@{
+                properties = [ordered]@{
+                    configuration = [ordered]@{
+                        secrets = @(
+                            [ordered]@{ name = 'override-use-mi-fic-assertion-client-id'; value = $f.identityClientId.value }
+                            [ordered]@{ name = 'entra-client-secret'; value = $entra.clientSecret }
+                        )
                     }
-                })
-                try {
-                    Invoke-Az rest --method PATCH --url $appArmUrl --headers "Content-Type=application/json" --body "@$secretPatchFile" | Out-Null
-                } finally {
-                    Remove-Item -LiteralPath $secretPatchFile -Force -ErrorAction SilentlyContinue
                 }
-            }
-            $liveAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName = $targetAuthSecretName
-            $authPutFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-auth-put-$([guid]::NewGuid()).json"
-            Write-LocalJson -Path $authPutFile -Object ([ordered]@{ properties = $liveAuth.properties })
+            })
             try {
-                Invoke-Az rest --method PUT --url $authArmUrl --headers "Content-Type=application/json" --body "@$authPutFile" | Out-Null
+                Invoke-Az rest --method PATCH --url $appArmUrl --headers "Content-Type=application/json" --body "@$secretPatchFile" | Out-Null
             } finally {
-                Remove-Item -LiteralPath $authPutFile -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $secretPatchFile -Force -ErrorAction SilentlyContinue
             }
+            # ARM PATCH on containerApps is async (202); wait for completion before switching authConfig.
+            $provState = ''
+            for ($poll = 0; $poll -lt 60; $poll++) {
+                $pollApp = Invoke-Az rest --method GET --url $appArmUrl -o json | ConvertFrom-Json
+                $pollProps = if ($pollApp -and $pollApp.PSObject.Properties['properties']) { $pollApp.properties } else { $null }
+                $provState = if ($pollProps -and $pollProps.PSObject.Properties['provisioningState'] -and $null -ne $pollProps.provisioningState) { "$($pollProps.provisioningState)" } else { '' }
+                if ($provState -and $provState -cne 'InProgress') { break }
+                Start-Sleep -Seconds 3
+            }
+            if ($provState -cne 'Succeeded') {
+                throw "Container App secret PATCH did not reach provisioningState 'Succeeded' before authConfig switch (last state: '$provState')."
+            }
+        }
+        $aadReg.clientSecretSettingName = $targetAuthSecretName
+        $authPutFile = Join-Path ([System.IO.Path]::GetTempPath()) "excalidraw-auth-put-$([guid]::NewGuid()).json"
+        Write-LocalJson -Path $authPutFile -Object ([ordered]@{ properties = $liveAuth.properties })
+        try {
+            Invoke-Az rest --method PUT --url $authArmUrl --headers "Content-Type=application/json" --body "@$authPutFile" | Out-Null
+        } finally {
+            Remove-Item -LiteralPath $authPutFile -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -504,15 +534,25 @@ if ($binding.name) {
 }
 Save-State @{ lastCustomDomainCheck = $(if (-not $CustomDomain) { 'Not configured' } elseif (-not $binding.name) { 'Not bound yet' } elseif (-not $domainOk) { 'FAILED' } elseif ($binding.certificateId) { 'OK' } else { 'Certificate pending' }) }
 
-# Verify post-deploy authConfig and managed identity attachment.
+# Verify post-deploy authConfig, secret pruning, and managed identity attachment.
 $postAuth = Invoke-Az rest --method GET --url $authArmUrl -o json | ConvertFrom-Json
-$postSecretName = "$($postAuth.properties.identityProviders.azureActiveDirectory.registration.clientSecretSettingName)"
+$postReg = Get-AuthConfigRegistration -AuthConfig $postAuth
+$postSecretName = if ($postReg -and $postReg.PSObject.Properties['clientSecretSettingName']) { "$($postReg.clientSecretSettingName)" } else { '' }
 if ($postSecretName -cne $targetAuthSecretName) {
     throw "Post-deploy authConfig clientSecretSettingName is '$postSecretName', expected '$targetAuthSecretName'."
 }
-$postIdentity = Invoke-Az containerapp show -g $rg -n $appName --query "identity.userAssignedIdentities" -o json | ConvertFrom-Json
+$postApp = Invoke-Az containerapp show -g $rg -n $appName --query "{uami:identity.userAssignedIdentities,secretNames:properties.configuration.secrets[].name}" -o json | ConvertFrom-Json
+$postIdentity = $postApp.uami
 if (-not $postIdentity -or -not ($postIdentity.PSObject.Properties.Name | Where-Object { $_ -ieq $f.identityId.value })) {
     throw "Post-deploy check failed: user-assigned identity '$($f.identityId.value)' is not attached to $appName."
+}
+$postSecretNames = @($postApp.secretNames | Where-Object { $_ })
+$inactiveAuthSecretName = if ($authConfig.useFederatedIdentityCredential) { 'entra-client-secret' } else { 'override-use-mi-fic-assertion-client-id' }
+if ($postSecretNames -cnotcontains $targetAuthSecretName) {
+    throw "Post-deploy check failed: expected secret '$targetAuthSecretName' missing from $appName."
+}
+if ($postSecretNames -ccontains $inactiveAuthSecretName) {
+    throw "Post-deploy check failed: inactive auth secret '$inactiveAuthSecretName' was not pruned from $appName."
 }
 
 if ($healthy) {
@@ -522,7 +562,7 @@ if ($healthy) {
 }
 if ($authConfig.useFederatedIdentityCredential) {
     Write-Host "Verify a fresh incognito/private browser sign-in to confirm MI-as-FIC token exchange (the automated health gate cannot exercise /.auth/login/aad/callback)." -ForegroundColor Cyan
-    $legacyPassCreds = if ($appInfo -and $appInfo.PSObject.Properties['passwordCredentials']) { @($appInfo.passwordCredentials) } else { @() }
+    $legacyPassCreds = if ($appInfo -and $appInfo.PSObject.Properties['passwordCredentials']) { @($appInfo.passwordCredentials | Where-Object { $_ }) } else { @() }
     $hasLocalSecret = -not [string]::IsNullOrWhiteSpace("$($entra.clientSecret)")
     if ($legacyPassCreds.Count -gt 0 -or $hasLocalSecret) {
         Write-Host ""
