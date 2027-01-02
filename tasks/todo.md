@@ -44,7 +44,7 @@ Plan: [tasks/plan.md](plan.md) · Kanban: [Excalidraw on Azure (Project #20)](ht
 **Dependencies:** Checkpoint 0. **Files likely touched:** `docs/design-review.md`. **Scope:** XS.
 
 ### Slice 1.2 — `#10` Implementation: FIC Bicep + Scripts + Zero-Downtime Migration
-> **Status:** code merged; independent code review (Round 18) and live migration are PENDING (review waived temporarily after quota exhaustion).
+> **Status:** code merged (`#27`) and independent code review + re-review fixes merged (`#28`, `2271236`); live production Container App migration and fresh incognito sign-in test remain pending explicit user go-ahead.
 **Description:** Remove client secret requirement from `infra/app.bicep`, `scripts/1-register-entra-app.ps1`, and `scripts/2-deploy-infra.ps1` by idempotently configuring the FIC on the Entra app after Stage 1 creates the UAMI, with a clean migration path for existing deployments (including approved live migration on the production Container App).
 **Acceptance criteria:**
 - [ ] Fresh deployment creates zero Entra client secrets and stores zero secrets in `app.bicep` / `entra-app.local.json`.
@@ -54,17 +54,17 @@ Plan: [tasks/plan.md](plan.md) · Kanban: [Excalidraw on Azure (Project #20)](ht
 **Dependencies:** Slice 1.1. **Files likely touched:** `infra/app.bicep`, `scripts/1-register-entra-app.ps1`, `scripts/2-deploy-infra.ps1`, `scripts/common.ps1`, `scripts/test-scripts.ps1`, `docs/`. **Scope:** M.
 
 ### Slice 1.3 — `#21` Cloud-Synced Editor Preferences (End-to-End Vertical Slice)
-**Description:** Persist allowlisted editor preferences (`themeMode`: `"light" | "dark" | "system"`, `gridSize`, `defaultElementStyles`) in `users/<oid>/preferences.json` (reusing `META_LIMIT` 8 KiB, `UploadBudget`, and `If-Match` ETag CAS) and sync across browsers/tabs without overriding active drawing properties or leaking across sign-out.
+**Description:** Persist allowlisted editor preferences (`themeMode`: `"light" | "dark" | "system"`, `gridModeEnabled`, `gridSize`, `gridStep`, `defaultElementStyles`) in `users/<oid>/preferences.json` (reusing `META_LIMIT` 8 KiB, `UploadBudget`, and `If-Match` ETag CAS) and sync across browsers/tabs without overriding active drawing properties or leaking across sign-out.
 **Acceptance criteria:**
-- [ ] `GET`/`PUT /api/v2/me/preferences` strictly validates allowlisted keys/ranges (`400`/`413` on invalid/oversized payloads), enforces per-user scoping, returns `404` when absent, and supports `If-Match`.
-- [ ] Frontend loads on startup, debounce-saves updates, auto-follows `prefers-color-scheme` for `"system"`, falls back cleanly on `404`/offline, syncs sibling tabs, and clears on explicit sign-out.
-- [ ] `web/cloud-drawings/app-integration.patch` untouched or minimal; Independent Decision + Code Reviews recorded.
+- [x] `GET`/`PUT /api/v2/me/preferences` strictly validates allowlisted keys/ranges (`400`/`413` on invalid/oversized payloads), enforces per-user scoping, returns `404` when absent, and supports `If-Match`.
+- [x] Frontend loads on startup, debounce-saves updates, auto-follows `prefers-color-scheme` for `"system"`, falls back cleanly on `404`/offline, syncs sibling tabs, and clears on explicit sign-out.
+- [x] `web/cloud-drawings/app-integration.patch` untouched or minimal; Independent Decision + Code Reviews recorded.
 **Verification:** `npm --prefix backend test`, `docker build --target build web`, `yarn test:typecheck`, Vitest, ESLint (`--max-warnings=0`), Prettier (`--check`), `e2e/drawings.mjs` (two-context sync + `404` fallback).
 **Dependencies:** Checkpoint 0 (parallelizable with `#10`). **Files likely touched:** `backend/src/api.js`, `backend/test/server.test.js`, `web/cloud-drawings/excalidraw-app/data/cloudDrawings.ts`, new `cloudPreferences.ts` + tests, `e2e/drawings.mjs`, `docs/`. **Scope:** M.
 
 ### Checkpoint 1: Wave 1 Complete
 - [ ] `#10` merged, live production app migrated to FIC and verified
-- [ ] `#21` merged, CI green, reviews recorded
+- [x] `#21` merged, CI green, reviews recorded
 - [ ] Project #20 cards moved to Done
 
 ---

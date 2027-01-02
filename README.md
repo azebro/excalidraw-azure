@@ -38,8 +38,9 @@ Browser ──HTTPS──> ACA ingress ──> Easy Auth (Entra ID) ──> web 
   export/import (with preview, collision copies, and ZIP-bomb guards),
   append-vs-replace when dropping `.excalidraw` files onto a canvas,
   in-app version history & trash restore, lazy raster drawing thumbnails
-  with a **List / Grid** toggle, and cloud-synced Excalidraw shape
-  libraries across devices. Group drawings into personal **workspaces**; anything not in one shows under **Personal**.
+  with a **List / Grid** toggle, cloud-synced Excalidraw shape libraries,
+  and cloud-synced editor preferences (theme mode including `system`,
+  grid visibility, and default element styles) across devices. Group drawings into personal **workspaces**; anything not in one shows under **Personal**.
 - Share links and collaboration rooms are end-to-end encrypted in the
   browser, so the server only stores ciphertext. My drawings are stored as
   plain JSON, protected by sign-in, per-user scoping and Azure encryption
@@ -195,7 +196,10 @@ history burst grouping/read-only preview/open-as-copy/restore/`If-Match`,
 recently deleted restore, 375×812 mobile layout, cloud-synced shape
 libraries across browsers, stale-tab merge, `#addLibrary=`, user-switch
 isolation, sign-out cleanup, and lazy raster thumbnails with List/Grid
-view, `304` revalidation, duplicate copy, and delete cleanup):
+view, `304` revalidation, duplicate copy, delete cleanup, and
+cloud-synced editor preferences across contexts, `system` theme
+auto-follow, cross-tab sync, active-drawing preservation, `412` merge,
+and sign-out cleanup):
 
 1. Build the frontend the same way `web/Dockerfile` does, outside the repo
    (or `docker build --target build web` and copy out

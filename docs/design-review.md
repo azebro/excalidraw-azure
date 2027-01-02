@@ -675,3 +675,42 @@ Code review (independent review of merged PR `#27` / `89dd980`, closing pending 
 | 10a | Critical | Re-review: `scripts/2-deploy-infra.ps1` `$liveAuth?.properties...` parsed `$liveAuth?` as an undefined variable in PowerShell (silently skipping the zero-downtime transition), and `?.` is not GA in PS 7.0 | ✅ Fixed: removed all `?.` usage, added PS 7.0-safe `Get-AuthConfigRegistration` helper and explicit property checks with unit tests |
 | 10b | Medium | Re-review: bare `404` regex could false-match correlation IDs on `GET authConfigs/current`, and `2>&1` warnings could break `ConvertFrom-Json` | ✅ Fixed: added `Test-ArmNotFoundError` helper (with negative correlation-ID tests) and passed `--only-show-errors` to `Invoke-AzRestWithOutput` |
 | 11 | High | **Live migration of the production app and a fresh-incognito sign-in test** | ⏳ Pending: execute after these review fixes are re-reviewed and merged |
+
+## Round 19 — Cloud-synced editor preferences, Issue #21 (2027-01-02)
+
+Adds `GET`/`PUT /api/v2/me/preferences` backed by per-user
+`users/<oid>/preferences.json` (`META_LIMIT` 8 KiB, `UploadBudget`, strict
+allowlist, canonical JSON, conditional `If-Match`/`If-None-Match: *`) and a
+frontend `useCloudPreferences` sync engine wired via a 2-line prop addition
+(`appTheme`, `setAppTheme`) in `app-integration.patch`.
+
+Decision review (before implementation, independent):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | Critical | Startup race with Excalidraw async `initializeScene()` (`excalidraw-state`) and shared-browser user-switch leak on `404` | ✅ Fixed: gates startup apply/tracking on `!isLoading`, clears theme/meta/rev on user switch, resets defaults on switched-user `404` without uploading stale state |
+| 2 | Critical | Programmatic scene loads & `resetScene()` could overwrite cloud preferences, or applying cloud `gridSize`/`gridStep` could override loaded drawings | ✅ Fixed: programmatic suppression bridge around `openDrawing`, `restoreVersion`, `openVersionAsCopy`, `newDrawingIn`, `startBlank`; skips `gridSize`/`gridStep` when a scene is active; re-applies prefs after `resetScene()` |
+| 3 | High | Excalidraw UI toggles `gridModeEnabled`, not `gridSize`/`gridStep` | ✅ Fixed: added optional boolean `gridModeEnabled` to backend allowlist and frontend sync model |
+| 4 | High | Sign-out race: `setAppTheme()` `useLayoutEffect` re-writes `excalidraw-theme` after `removeItem`, and `resetScene()` can trigger preference `PUT`s | ✅ Fixed: flushes prefs first, trips terminal `signedOut`, resets `DEFAULT_RESET_APP_STATE` in `updateScene`, skips `setAppTheme()`, removes preference keys before navigation |
+| 5 | High | Unload `keepalive` flush lacked serialization, persisted dirty state, and status-`0` fallback retry | ✅ Fixed: mirrors `cloudLibraryAdapter.ts` (`inFlightFlush` + `reflushRequested`, persisted `pendingPatch`/`pendingKeepalive`, visible-online retry) |
+| 6 | High | Async `suppressRef` ping-pong across tabs, dirty-field clobbering, and in-flight edit loss | ✅ Fixed: updates `lastObserved` before `setAppTheme`, merges remote underneath `pendingPatch`, subtracts only unchanged sent fields on `200`, uses Web Locks |
+| 7 | Medium | Sparse payload semantics, `412` + refetch `404` switching to `If-None-Match: *`, non-retryable `400`/`401`/`413` | ✅ Fixed |
+| 8 | Medium | Backend validator hardening (`Object.keys` allowlist against `Set`, `__proto__` safety, `-0` normalization, canonical `size`, `PreconditionFailedError` message, `FONT_FAMILY` check) | ✅ Fixed |
+| 9 | Medium | `focus` retry storming & cross-device open-tab sync | ✅ Fixed: deduplicated `inFlightReconcile` + 30 s cooldown on `visibilitychange`/`focus` |
+| 10 | Medium | CI Vitest allowlist, Dockerfile fail-closed grep, Azurite integration, docs & E2E coverage | ✅ Fixed |
+| 11 | Low | Quiet background error UX & `allowSystemTheme` verification | ✅ Fixed: silent transient retries on offline/5xx |
+
+Code review (before committing):
+
+| # | Sev | Finding | Status |
+|---|---|---|---|
+| 1 | High | Non-canonical `defaultElementStyles` key order broke `keepalive` hash matching in `doesPendingPreferencesKeepaliveMatch` / `putCloudPreferences` | ✅ Fixed: canonicalized top-level + `STYLE_KEYS` order in `serializeEditorPreferences` and hashed canonicalized `remote.preferences` (with out-of-order regression test) |
+| 2 | High | `appThemeRef.current = appTheme` on every render could revert remote theme updates, and 150 ms blanket `programmaticDepthRef` could swallow quick user edits | ✅ Fixed: added `expectedRemoteThemeRef`, decoupled `themeMode` tracking from `recordAppStateChange`, and switched suppression release to `rAF + setTimeout(0)` |
+| 3 | High | File-open / file-drop / `#room=` loads bypassed suppression (`isLoading: true → false` never re-baselined; file drops didn't notify bridge) | ✅ Fixed: tracks `wasLoadingRef` transition to re-baseline without diffing, and invokes bridge in `onFileLoaded` / `handleFileDropReplace` |
+| 4 | Medium | Startup `pendingKeepalive` match wiped live edits made while initial `GET` was in flight | ✅ Fixed: only merges `meta.pendingPatch` after `GET` when `pendingKeepalive` did not match, never wiping live `pendingPatchRef` |
+| 5 | Medium | Cross-tab `storage` event dropped during in-flight reconcile, and clean tab could overwrite sibling's persisted `pendingPatch` | ✅ Fixed: added `reconcileAgainRef` follow-up and preserved higher-`seq` same-user `pendingPatch` in `persistMeta()` |
+| 6 | Medium | Redundant storage round-trips & precondition-before-validation in `putPreferences` (`412` instead of `400` on malformed JSON) | ✅ Fixed: validates `META_LIMIT` JSON (`readPreferences`) before a single conditional `store.put` |
+| 7 | Medium | `401` on startup/reconcile did not halt 30 s `focus`/`visibilitychange` polling | ✅ Fixed: sets `nonRetryableErrorRef = true` on `401` and guards `checkIfVisible` / `onOnline` |
+| 8 | Medium | E2E Step 34 lacked frontend `412` merge, shared-browser user-switch isolation, and `excalidraw-state` sign-out checks | ✅ Fixed in `e2e/drawings.mjs` Step 34 |
+| 9 | Low | `pagehide` right after `visibilitychange(hidden)` queued redundant `reflushRequested` for the same `seq` | ✅ Fixed: skips duplicate keepalive flush when same-`seq` keepalive flush is already in flight |
+| 10 | Low | Leftover no-op `await pB.evaluate(() => null);` in E2E Step 34 | ✅ Fixed |

@@ -71,7 +71,8 @@ COPY cloud-drawings/app-integration.patch /tmp/app-integration.patch
 RUN git apply --verbose /tmp/app-integration.patch \
  && grep -q '<CloudDrawingsTrigger />' excalidraw-app/App.tsx \
  && grep -q '<CloudDrawingsMenuItem />' excalidraw-app/components/AppMainMenu.tsx \
- && grep -q 'adapter: CloudLibraryAdapter' excalidraw-app/App.tsx
+ && grep -q 'adapter: CloudLibraryAdapter' excalidraw-app/App.tsx \
+ && grep -q 'setAppTheme={setAppTheme}' excalidraw-app/App.tsx
 
 ENV NODE_OPTIONS=--max-old-space-size=4096
 # After building: verify no hostname rewriting leaked in, and replace /sw.js

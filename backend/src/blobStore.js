@@ -12,6 +12,7 @@ import { DefaultAzureCredential, ManagedIdentityCredential } from "@azure/identi
 //   users/<userId>/workspaces.json      per-user workspaces + drawing ->
 //                                       workspace assignments (workspaces.js)
 //   users/<userId>/library.json         per-user synced Excalidraw shape library
+//   users/<userId>/preferences.json     per-user synced editor preferences (max 8 KiB)
 //   users/<userId>/thumbnails/<id>      optional PNG/WebP raster thumbnail
 //                                       (max 256 KiB)
 //

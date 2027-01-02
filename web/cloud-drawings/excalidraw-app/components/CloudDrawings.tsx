@@ -1,6 +1,7 @@
 // "My drawings": public entry point and orchestrator for the per-user cloud
 // library. Keeping these exports here leaves app-integration.patch untouched.
 
+import type { Theme } from "@excalidraw/element/types";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 
 import { useAtom } from "../app-jotai";
@@ -22,6 +23,7 @@ import {
 } from "./cloud-drawings/cloudLibraryAdapter";
 import { FileDropActionDialog } from "./cloud-drawings/FileDropActionDialog";
 import { useCloudAutosave } from "./cloud-drawings/useCloudAutosave";
+import { useCloudPreferences } from "./cloud-drawings/useCloudPreferences";
 
 import "./CloudDrawings.scss";
 
@@ -36,12 +38,25 @@ export {
 export const CloudDrawings = ({
   excalidrawAPI,
   isCollaborating,
+  appTheme,
+  setAppTheme,
 }: {
   excalidrawAPI: ExcalidrawImperativeAPI;
   isCollaborating: boolean;
+  appTheme: Theme | "system";
+  setAppTheme: (theme: Theme | "system") => void;
 }) => {
   const [isOpen, setOpen] = useAtom(cloudDrawingsDialogOpenAtom);
-  const cloud = useCloudAutosave({ excalidrawAPI, isCollaborating });
+  const preferences = useCloudPreferences({
+    excalidrawAPI,
+    appTheme,
+    setAppTheme,
+  });
+  const cloud = useCloudAutosave({
+    excalidrawAPI,
+    isCollaborating,
+    preferences,
+  });
   useCloudLibrarySync(excalidrawAPI);
 
   return (

@@ -225,6 +225,59 @@ try {
   assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
   const finalTrash = (await call("GET", "/me/trash")).body.drawings.map((x) => x.id);
   assert.ok(!finalTrash.some((id) => id.includes("thumbnail")), "thumbnails must never appear in /me/trash");
+
+  // Per-user editor preferences: GET 404 -> If-None-Match: * -> 412 race -> GET + ETag -> stale If-Match 412 -> valid update.
+  assert.equal((await fetch(`${base}/me/preferences`, { headers: who })).status, 404);
+  const prefCreate = await fetch(`${base}/me/preferences`, {
+    method: "PUT",
+    headers: { ...who, "if-none-match": "*", "content-type": "application/json" },
+    body: JSON.stringify({ themeMode: "dark", gridModeEnabled: true, defaultElementStyles: { strokeColor: "#1971c2" } }),
+  });
+  assert.equal(prefCreate.status, 200);
+  const pref1 = await prefCreate.json();
+  assert.equal(
+    (
+      await fetch(`${base}/me/preferences`, {
+        method: "PUT",
+        headers: { ...who, "if-none-match": "*", "content-type": "application/json" },
+        body: JSON.stringify({ themeMode: "light" }),
+      })
+    ).status,
+    412,
+  );
+  const prefGet = await fetch(`${base}/me/preferences`, { headers: who });
+  assert.equal(prefGet.status, 200);
+  assert.equal(unquote(prefGet.headers.get("etag")), unquote(pref1.etag));
+  assert.deepEqual(await prefGet.json(), {
+    version: 1,
+    themeMode: "dark",
+    gridModeEnabled: true,
+    defaultElementStyles: { strokeColor: "#1971c2" },
+  });
+  assert.equal(
+    (
+      await fetch(`${base}/me/preferences`, {
+        method: "PUT",
+        headers: { ...who, "if-match": '"0xSTALE"', "content-type": "application/json" },
+        body: JSON.stringify({ themeMode: "system" }),
+      })
+    ).status,
+    412,
+  );
+  const prefUpdate = await fetch(`${base}/me/preferences`, {
+    method: "PUT",
+    headers: { ...who, "if-match": pref1.etag, "content-type": "application/json" },
+    body: JSON.stringify({ themeMode: "system", gridModeEnabled: false }),
+  });
+  assert.equal(prefUpdate.status, 200);
+  assert.deepEqual((await (await fetch(`${base}/me/preferences`, { headers: who })).json()), {
+    version: 1,
+    themeMode: "system",
+    gridModeEnabled: false,
+  });
+  assert.deepEqual((await call("GET", "/me/drawings")).body.drawings, []);
+  const prefTrash = (await call("GET", "/me/trash")).body.drawings.map((x) => x.id);
+  assert.ok(!prefTrash.includes("preferences.json"), "preferences.json must never appear in /me/trash");
   console.log("azurite integration: OK");
 } finally {
   await app.close();

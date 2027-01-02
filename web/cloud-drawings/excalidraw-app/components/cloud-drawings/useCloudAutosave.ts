@@ -39,6 +39,11 @@ import {
   WORKSPACES_REVISION_STORAGE_KEY,
 } from "../../data/cloudDrawings";
 
+import {
+  clearPreferencesLocalStorage,
+  DEFAULT_RESET_APP_STATE,
+} from "../../data/cloudPreferences";
+
 import { prepareAppendedScene } from "./appendScene";
 import {
   activeCloudDrawingAtom,
@@ -65,6 +70,7 @@ import {
 import { ThumbnailCache, ThumbnailUploadScheduler } from "./thumbnailCache";
 import { generateThumbnailBlob } from "./thumbnailGenerator";
 
+import type { CloudPreferencesBridge } from "./useCloudPreferences";
 import type { ThumbnailSnapshot } from "./thumbnailGenerator";
 import type {
   ActiveCloudDrawing,
@@ -80,9 +86,11 @@ const isSharedSceneHash = (hash: string) => /^#(room|json)=/.test(hash);
 export const useCloudAutosave = ({
   excalidrawAPI,
   isCollaborating,
+  preferences,
 }: {
   excalidrawAPI: ExcalidrawImperativeAPI;
   isCollaborating: boolean;
+  preferences?: CloudPreferencesBridge;
 }) => {
   const [active, setActiveState] = useAtom(activeCloudDrawingAtom);
   const [saveState, setSaveState] = useAtom(saveStateAtom);
@@ -706,6 +714,10 @@ export const useCloudAutosave = ({
                 `Opened a file, so the canvas is no longer saved to "${linked.name}". The saved copy is unchanged.`,
               );
             }
+            preferences?.onBeforeProgrammaticSceneChange();
+            window.requestAnimationFrame(() =>
+              preferences?.onAfterSceneLoaded(),
+            );
             return true;
           }),
         );
@@ -741,7 +753,7 @@ export const useCloudAutosave = ({
         pendingFileDropRef.current = null;
       }
     };
-  }, [currentScene, detach]);
+  }, [currentScene, detach, preferences]);
 
   const handleFileDropCancel = useCallback(() => {
     const current = pendingFileDropRef.current;
@@ -760,6 +772,8 @@ export const useCloudAutosave = ({
     const linked = activeRef.current;
     if (!linked) {
       // Unsaved-canvas warning is already shown in FileDropActionDialog.
+      preferences?.onBeforeProgrammaticSceneChange();
+      window.requestAnimationFrame(() => preferences?.onAfterSceneLoaded());
       current.resolve(true);
       return;
     }
@@ -774,13 +788,15 @@ export const useCloudAutosave = ({
           `Opened a file, so the canvas is no longer saved to "${linked.name}". The saved copy is unchanged.`,
         );
       }
+      preferences?.onBeforeProgrammaticSceneChange();
+      window.requestAnimationFrame(() => preferences?.onAfterSceneLoaded());
       current.resolve(true);
     } catch {
       current.resolve(false);
     } finally {
       fileDropBusyRef.current = false;
     }
-  }, [confirmLeavingCanvas, detach]);
+  }, [confirmLeavingCanvas, detach, preferences]);
 
   const handleFileDropAppend = useCallback(async () => {
     const current = pendingFileDropRef.current;
@@ -1090,6 +1106,7 @@ export const useCloudAutosave = ({
     );
     clearTimer();
     suppressRef.current = true;
+    preferences?.onBeforeProgrammaticSceneChange();
     try {
       excalidrawAPI.addFiles(Object.values(data.files));
       excalidrawAPI.updateScene({
@@ -1105,6 +1122,7 @@ export const useCloudAutosave = ({
         workspaceId: info.workspaceId ?? null,
       });
     } finally {
+      preferences?.onAfterSceneLoaded();
       suppressRef.current = false;
     }
     excalidrawAPI.scrollToContent(undefined, { fitToContent: true });
@@ -1153,6 +1171,7 @@ export const useCloudAutosave = ({
     );
     clearTimer();
     suppressRef.current = true;
+    preferences?.onBeforeProgrammaticSceneChange();
     try {
       excalidrawAPI.resetScene();
       excalidrawAPI.history.clear();
@@ -1167,6 +1186,7 @@ export const useCloudAutosave = ({
         workspaceId: info.workspaceId ?? null,
       });
     } finally {
+      preferences?.onAfterResetScene();
       suppressRef.current = false;
     }
     return true;
@@ -1240,8 +1260,13 @@ export const useCloudAutosave = ({
       return false;
     }
     detach();
-    excalidrawAPI.resetScene();
-    excalidrawAPI.history.clear();
+    preferences?.onBeforeProgrammaticSceneChange();
+    try {
+      excalidrawAPI.resetScene();
+      excalidrawAPI.history.clear();
+    } finally {
+      preferences?.onAfterResetScene();
+    }
     return true;
   };
 
@@ -1397,6 +1422,7 @@ export const useCloudAutosave = ({
         excalidrawAPI.getSceneElementsIncludingDeleted(),
       );
       suppressRef.current = true;
+      preferences?.onBeforeProgrammaticSceneChange();
       try {
         excalidrawAPI.addFiles(Object.values(data.files));
         excalidrawAPI.updateScene({
@@ -1415,6 +1441,7 @@ export const useCloudAutosave = ({
               : drawing.workspaceId ?? null,
         });
       } finally {
+        preferences?.onAfterSceneLoaded();
         suppressRef.current = false;
       }
       scheduleThumbnail(
@@ -1515,6 +1542,7 @@ export const useCloudAutosave = ({
     );
     clearTimer();
     suppressRef.current = true;
+    preferences?.onBeforeProgrammaticSceneChange();
     try {
       excalidrawAPI.addFiles(Object.values(data.files));
       excalidrawAPI.updateScene({
@@ -1530,6 +1558,7 @@ export const useCloudAutosave = ({
         workspaceId: created.workspaceId ?? null,
       });
     } finally {
+      preferences?.onAfterSceneLoaded();
       suppressRef.current = false;
     }
     scheduleThumbnail(
@@ -1607,15 +1636,26 @@ export const useCloudAutosave = ({
           return;
         }
       }
+      if (preferences?.hasPendingChanges()) {
+        for (let i = 0; i < 3 && preferences.hasPendingChanges(); i++) {
+          const ok = await preferences.flushNow();
+          if (!ok) {
+            break;
+          }
+        }
+      }
+      preferences?.beginSignOut();
       detach();
-      // Reset the in-memory scene AND title BEFORE removing localStorage keys
-      // so Excalidraw's own unload flush writes an empty canvas instead of
-      // restoring the signed-out user's private diagram or name on a shared
-      // browser.
+      // Reset the in-memory scene, title AND synced editor preferences BEFORE
+      // removing localStorage keys so Excalidraw's own unload flush writes an
+      // empty default canvas instead of restoring the signed-out user's
+      // private diagram, name, or styles on a shared browser. Do NOT call
+      // setAppTheme() here — its React useLayoutEffect would re-write
+      // excalidraw-theme after removeItem.
       suppressRef.current = true;
       excalidrawAPI.resetScene();
       excalidrawAPI.updateScene({
-        appState: { name: DEFAULT_NAME },
+        appState: { name: DEFAULT_NAME, ...DEFAULT_RESET_APP_STATE },
         captureUpdate: CaptureUpdateAction.NEVER,
       });
       excalidrawAPI.history.clear();
@@ -1623,9 +1663,12 @@ export const useCloudAutosave = ({
         localStorage.removeItem("excalidraw");
         localStorage.removeItem("excalidraw-state");
       } catch {}
+      clearPreferencesLocalStorage();
       await clearLocalLibraryOnSignOut(excalidrawAPI);
       thumbnailSchedulerRef.current?.cancelAll();
       thumbnailCacheRef.current?.clear();
+      // Clear preference keys again synchronously immediately before navigation.
+      clearPreferencesLocalStorage();
       navigating = true;
       window.location.assign(LOGOUT_URL);
     } catch (error) {
@@ -1641,7 +1684,7 @@ export const useCloudAutosave = ({
         setSigningOut(false);
       }
     }
-  }, [confirmLeavingCanvas, detach, excalidrawAPI, setSigningOut]);
+  }, [confirmLeavingCanvas, detach, excalidrawAPI, preferences, setSigningOut]);
 
   const signOutRef = useRef(signOut);
   signOutRef.current = signOut;

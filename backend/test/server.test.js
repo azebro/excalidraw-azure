@@ -700,6 +700,194 @@ test("library: validation, LIBRARY_LIMIT_BYTES (413), and UploadBudget (503)", a
   );
 });
 
+// --- per-user editor preferences ----------------------------------------------
+
+test("preferences: auth, 404, 405, create, get, If-None-Match, If-Match, canonical JSON, isolation", async () => {
+  await withServer(async (call) => {
+    // Requires authenticated user.
+    assert.equal((await call(null, "GET", "/me/preferences")).status, 401);
+    assert.equal((await call(null, "PUT", "/me/preferences", { themeMode: "dark" })).status, 401);
+
+    // 404 when absent.
+    const missing = await call(ALICE, "GET", "/me/preferences");
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.error, "Preferences not found");
+
+    // 405 on unsupported methods.
+    const del = await call(ALICE, "DELETE", "/me/preferences");
+    assert.equal(del.status, 405);
+    assert.match(del.headers.get("allow"), /GET/);
+    assert.match(del.headers.get("allow"), /PUT/);
+    assert.equal((await call(ALICE, "POST", "/me/preferences", {})).status, 405);
+
+    // If-Match: * fails when blob does not exist yet.
+    assert.equal((await call(ALICE, "PUT", "/me/preferences", { themeMode: "dark" }, { "if-match": "*" })).status, 412);
+
+    // Create with If-None-Match: *.
+    const initial = {
+      themeMode: "dark",
+      gridModeEnabled: true,
+      gridSize: 24,
+      gridStep: 4,
+      defaultElementStyles: {
+        strokeColor: "#1e1e1e",
+        backgroundColor: "transparent",
+        fillStyle: "solid",
+        strokeWidth: 2,
+        strokeStyle: "dashed",
+        roughness: 0,
+        fontFamily: 5,
+        opacity: 80,
+      },
+    };
+    const created = await call(ALICE, "PUT", "/me/preferences", initial, { "if-none-match": "*" });
+    assert.equal(created.status, 200);
+    assert.equal(created.headers.get("etag"), created.body.etag);
+    assert.ok(created.body.updatedAt);
+    assert.deepEqual(created.body.preferences, { version: 1, ...initial });
+    assert.equal(created.body.size, Buffer.byteLength(JSON.stringify({ version: 1, ...initial })));
+
+    // Duplicate If-None-Match: * -> 412.
+    const race = await call(ALICE, "PUT", "/me/preferences", { themeMode: "light" }, { "if-none-match": "*" });
+    assert.equal(race.status, 412);
+    assert.equal(race.body.error, "Preferences were changed elsewhere");
+
+    // GET round-trips canonical JSON + headers; trailing slash parity.
+    const fetched = await call(ALICE, "GET", "/me/preferences/");
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.headers.get("cache-control"), "no-store");
+    assert.equal(fetched.headers.get("etag"), created.body.etag);
+    assert.ok(fetched.headers.get("x-preferences-updated-at"));
+    assert.deepEqual(fetched.body, { version: 1, ...initial });
+
+    // Bob is isolated; preferences.json never leaks into /me/drawings or /me/trash.
+    assert.equal((await call(BOB, "GET", "/me/preferences")).status, 404);
+    assert.deepEqual((await call(ALICE, "GET", "/me/drawings")).body.drawings, []);
+    assert.deepEqual((await call(ALICE, "GET", "/me/trash")).body.drawings, []);
+
+    // If-Match: stale -> 412, weak/unquoted -> 200, "*" -> 200, unconditional -> 200.
+    const stale = await call(ALICE, "PUT", "/me/preferences", { themeMode: "system" }, { "if-match": '"0xOLD"' });
+    assert.equal(stale.status, 412);
+    assert.equal(stale.body.error, "Preferences were changed elsewhere");
+
+    const unquoted = created.body.etag.replace(/"/g, "");
+    const weakUpdate = await call(
+      ALICE,
+      "PUT",
+      "/me/preferences",
+      { themeMode: "system", defaultElementStyles: {} },
+      { "if-match": `W/"${unquoted}"` },
+    );
+    assert.equal(weakUpdate.status, 200);
+    assert.deepEqual(weakUpdate.body.preferences, { version: 1, themeMode: "system" });
+
+    const wildUpdate = await call(ALICE, "PUT", "/me/preferences", { gridModeEnabled: false }, { "if-match": "*" });
+    assert.equal(wildUpdate.status, 200);
+    assert.deepEqual(wildUpdate.body.preferences, { version: 1, gridModeEnabled: false });
+
+    const overwrite = await call(ALICE, "PUT", "/me/preferences", { themeMode: "light" });
+    assert.equal(overwrite.status, 200);
+    assert.deepEqual((await call(ALICE, "GET", "/me/preferences")).body, { version: 1, themeMode: "light" });
+  });
+});
+
+test("preferences: strict allowlist validation, META_LIMIT (413), and UploadBudget (503)", async () => {
+  await withServer(async (call) => {
+    const badPayloads = [
+      "not json",
+      "[]",
+      "null",
+      JSON.stringify({ unknownKey: true }),
+      '{"__proto__":{"polluted":true}}',
+      JSON.stringify({ constructor: {} }),
+      JSON.stringify({ version: 2 }),
+      JSON.stringify({ version: "1" }),
+      JSON.stringify({ themeMode: "auto" }),
+      JSON.stringify({ gridModeEnabled: "true" }),
+      JSON.stringify({ gridSize: 0 }),
+      JSON.stringify({ gridSize: 201 }),
+      JSON.stringify({ gridSize: 10.5 }),
+      JSON.stringify({ gridSize: "20" }),
+      JSON.stringify({ gridStep: 0 }),
+      JSON.stringify({ gridStep: 21 }),
+      JSON.stringify({ gridStep: 2.5 }),
+      JSON.stringify({ defaultElementStyles: null }),
+      JSON.stringify({ defaultElementStyles: [] }),
+      JSON.stringify({ defaultElementStyles: { unknownStyle: 1 } }),
+      '{"defaultElementStyles":{"__proto__":{"x":1}}}',
+      JSON.stringify({ defaultElementStyles: { strokeColor: "red" } }),
+      JSON.stringify({ defaultElementStyles: { strokeColor: "url(javascript:alert(1))" } }),
+      JSON.stringify({ defaultElementStyles: { backgroundColor: "#12" } }),
+      JSON.stringify({ defaultElementStyles: { fillStyle: "dots" } }),
+      JSON.stringify({ defaultElementStyles: { strokeWidth: 0 } }),
+      JSON.stringify({ defaultElementStyles: { strokeWidth: 21 } }),
+      JSON.stringify({ defaultElementStyles: { strokeStyle: "wavy" } }),
+      JSON.stringify({ defaultElementStyles: { roughness: -1 } }),
+      JSON.stringify({ defaultElementStyles: { roughness: 3 } }),
+      JSON.stringify({ defaultElementStyles: { roughness: 1.5 } }),
+      JSON.stringify({ defaultElementStyles: { fontFamily: 4 } }),
+      JSON.stringify({ defaultElementStyles: { fontFamily: 99 } }),
+      JSON.stringify({ defaultElementStyles: { opacity: -1 } }),
+      JSON.stringify({ defaultElementStyles: { opacity: 101 } }),
+      JSON.stringify({ defaultElementStyles: { opacity: 50.5 } }),
+    ];
+    for (const body of badPayloads) {
+      const res = await call(ALICE, "PUT", "/me/preferences", body);
+      assert.equal(res.status, 400, `expected 400 for body=${body}`);
+    }
+
+    // Valid edge cases accepted (including -0 normalization via raw JSON).
+    const edgeCases = [
+      { defaultElementStyles: { strokeColor: "transparent", backgroundColor: "#fff" } },
+      { defaultElementStyles: { strokeColor: "#1e1e1eff", strokeWidth: 0.5, roughness: 0, opacity: 0 } },
+      { defaultElementStyles: { strokeWidth: 20, roughness: 2, opacity: 100 } },
+    ];
+    for (const body of edgeCases) {
+      const res = await call(ALICE, "PUT", "/me/preferences", body);
+      assert.equal(res.status, 200, `expected 200 for ${JSON.stringify(body)}`);
+    }
+    const negZero = await call(ALICE, "PUT", "/me/preferences", '{"defaultElementStyles":{"roughness":-0,"opacity":-0}}');
+    assert.equal(negZero.status, 200);
+    assert.equal(Object.is(negZero.body.preferences.defaultElementStyles.roughness, 0), true);
+    assert.equal(Object.is(negZero.body.preferences.defaultElementStyles.opacity, 0), true);
+
+    for (const ff of [1, 2, 3, 5, 6, 7, 8, 9, 10]) {
+      const res = await call(ALICE, "PUT", "/me/preferences", { defaultElementStyles: { fontFamily: ff } });
+      assert.equal(res.status, 200, `expected fontFamily=${ff} to be accepted`);
+    }
+
+    // Header validation.
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/preferences", { themeMode: "light" }, { "if-match": "*", "if-none-match": "*" })).status,
+      400,
+    );
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/preferences", { themeMode: "light" }, { "if-none-match": '"abc"' })).status,
+      400,
+    );
+    assert.equal(
+      (await call(ALICE, "PUT", "/me/preferences", { themeMode: "light" }, { "if-match": "   " })).status,
+      400,
+    );
+
+    // Oversized (> 8 KiB META_LIMIT) -> 413 RequestTooLargeError.
+    const oversized = JSON.stringify({ themeMode: "dark", pad: "x".repeat(9000) });
+    const tooBig = await call(ALICE, "PUT", "/me/preferences", oversized);
+    assert.equal(tooBig.status, 413);
+    assert.equal(tooBig.body.error_class, "RequestTooLargeError");
+  });
+
+  // UploadBudget -> 503 + Retry-After: 2.
+  await withServer(
+    async (call) => {
+      const res = await call(ALICE, "PUT", "/me/preferences", { themeMode: "dark" });
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "2");
+    },
+    { uploadBudgetBytes: 10 },
+  );
+});
+
 // --- version history & trash restore ------------------------------------------
 
 test("versions: list, cap at 50, read, restore preserves history and current name", async () => {
