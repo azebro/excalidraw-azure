@@ -38,6 +38,8 @@ const routes = [
   { method: "GET", re: new RegExp(`^${API}/me$`), auth: true, handler: getMe },
   { method: "GET", re: new RegExp(`^${API}/me/library/?$`), auth: true, handler: getLibrary },
   { method: "PUT", re: new RegExp(`^${API}/me/library/?$`), auth: true, kind: "library", handler: putLibrary },
+  { method: "GET", re: new RegExp(`^${API}/me/preferences/?$`), auth: true, handler: getPreferences },
+  { method: "PUT", re: new RegExp(`^${API}/me/preferences/?$`), auth: true, kind: "meta", handler: putPreferences },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, handler: listDrawings },
   { method: "POST", re: new RegExp(`^${API}/me/drawings/?$`), auth: true, kind: "drawing", handler: createDrawing },
   { method: "GET", re: new RegExp(`^${API}/me/drawings/${ID}$`), auth: true, handler: getDrawing },
@@ -242,7 +244,25 @@ async function touchFlatFile(ctx, id) {
 
 const drawingsPrefix = (user) => `users/${user.id}/drawings/`;
 const libraryBlobName = (user) => `users/${user.id}/library.json`;
+const preferencesBlobName = (user) => `users/${user.id}/preferences.json`;
 const thumbnailBlobName = (user, id) => `users/${user.id}/thumbnails/${id}`;
+
+const PREF_TOP_KEYS = new Set(["version", "themeMode", "gridModeEnabled", "gridSize", "gridStep", "defaultElementStyles"]);
+const PREF_STYLE_KEYS = new Set([
+  "strokeColor",
+  "backgroundColor",
+  "fillStyle",
+  "strokeWidth",
+  "strokeStyle",
+  "roughness",
+  "fontFamily",
+  "opacity",
+]);
+const PREF_THEME_MODES = new Set(["light", "dark", "system"]);
+const PREF_FILL_STYLES = new Set(["hachure", "cross-hatch", "solid", "zigzag"]);
+const PREF_STROKE_STYLES = new Set(["solid", "dashed", "dotted"]);
+const PREF_FONT_FAMILIES = new Set([1, 2, 3, 5, 6, 7, 8, 9, 10]);
+const PREF_COLOR_RE = /^(transparent|#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})$/;
 
 const normalizeEtag = (etag) => String(etag ?? "").trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
 
@@ -616,6 +636,194 @@ async function putLibrary(ctx) {
   res.setHeader("ETag", etag);
   json(res, 200, {
     itemCount,
+    size: body.length,
+    etag,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+async function getPreferences({ res, store, user }) {
+  const blob = await store.openRead(preferencesBlobName(user));
+  if (!blob) return json(res, 404, { error: "Preferences not found" });
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": blob.length,
+    "Cache-Control": "no-store",
+    ETag: blob.etag,
+    "X-Preferences-Updated-At": new Date(blob.lastModified ?? Date.now()).toISOString(),
+  });
+  await pipeline(blob.stream, res);
+}
+
+const normalizeZero = (n) => (Object.is(n, -0) ? 0 : n);
+
+async function readPreferences(ctx) {
+  const raw = await readBody(ctx);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new BadRequest("Body must be preferences JSON object");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new BadRequest("Body must be preferences JSON object");
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!PREF_TOP_KEYS.has(key)) {
+      throw new BadRequest(`Unknown preference key: ${key}`);
+    }
+  }
+  const canonical = { version: 1 };
+  if (Object.prototype.hasOwnProperty.call(parsed, "version") && parsed.version !== 1) {
+    throw new BadRequest("version must be 1");
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "themeMode")) {
+    if (typeof parsed.themeMode !== "string" || !PREF_THEME_MODES.has(parsed.themeMode)) {
+      throw new BadRequest("themeMode must be 'light', 'dark', or 'system'");
+    }
+    canonical.themeMode = parsed.themeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "gridModeEnabled")) {
+    if (typeof parsed.gridModeEnabled !== "boolean") {
+      throw new BadRequest("gridModeEnabled must be a boolean");
+    }
+    canonical.gridModeEnabled = parsed.gridModeEnabled;
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "gridSize")) {
+    const v = parsed.gridSize;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 200) {
+      throw new BadRequest("gridSize must be an integer between 1 and 200");
+    }
+    canonical.gridSize = normalizeZero(v);
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "gridStep")) {
+    const v = parsed.gridStep;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 20) {
+      throw new BadRequest("gridStep must be an integer between 1 and 20");
+    }
+    canonical.gridStep = normalizeZero(v);
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "defaultElementStyles")) {
+    const styles = parsed.defaultElementStyles;
+    if (!styles || typeof styles !== "object" || Array.isArray(styles)) {
+      throw new BadRequest("defaultElementStyles must be an object");
+    }
+    const styleKeys = Object.keys(styles);
+    for (const key of styleKeys) {
+      if (!PREF_STYLE_KEYS.has(key)) {
+        throw new BadRequest(`Unknown style key: ${key}`);
+      }
+    }
+    const cleanStyles = {};
+    for (const colorKey of ["strokeColor", "backgroundColor"]) {
+      if (Object.prototype.hasOwnProperty.call(styles, colorKey)) {
+        const v = styles[colorKey];
+        if (typeof v !== "string" || !PREF_COLOR_RE.test(v)) {
+          throw new BadRequest(`${colorKey} must be a valid hex color or 'transparent'`);
+        }
+        cleanStyles[colorKey] = v;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "fillStyle")) {
+      const v = styles.fillStyle;
+      if (typeof v !== "string" || !PREF_FILL_STYLES.has(v)) {
+        throw new BadRequest("fillStyle must be 'hachure', 'cross-hatch', 'solid', or 'zigzag'");
+      }
+      cleanStyles.fillStyle = v;
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "strokeWidth")) {
+      const v = styles.strokeWidth;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0.5 || v > 20) {
+        throw new BadRequest("strokeWidth must be a finite number between 0.5 and 20");
+      }
+      cleanStyles.strokeWidth = normalizeZero(v);
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "strokeStyle")) {
+      const v = styles.strokeStyle;
+      if (typeof v !== "string" || !PREF_STROKE_STYLES.has(v)) {
+        throw new BadRequest("strokeStyle must be 'solid', 'dashed', or 'dotted'");
+      }
+      cleanStyles.strokeStyle = v;
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "roughness")) {
+      const v = styles.roughness;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 2) {
+        throw new BadRequest("roughness must be 0, 1, or 2");
+      }
+      cleanStyles.roughness = normalizeZero(v);
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "fontFamily")) {
+      const v = styles.fontFamily;
+      if (typeof v !== "number" || !Number.isInteger(v) || !PREF_FONT_FAMILIES.has(v)) {
+        throw new BadRequest("fontFamily must be a supported Excalidraw font family id");
+      }
+      cleanStyles.fontFamily = normalizeZero(v);
+    }
+    if (Object.prototype.hasOwnProperty.call(styles, "opacity")) {
+      const v = styles.opacity;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 100) {
+        throw new BadRequest("opacity must be an integer between 0 and 100");
+      }
+      cleanStyles.opacity = normalizeZero(v);
+    }
+    if (Object.keys(cleanStyles).length > 0) {
+      canonical.defaultElementStyles = cleanStyles;
+    }
+  }
+  const body = Buffer.from(JSON.stringify(canonical), "utf8");
+  return { body, preferences: canonical };
+}
+
+async function putPreferences(ctx) {
+  const { req, res, store, user } = ctx;
+  const ifMatch = req.headers["if-match"];
+  const ifNoneMatch = req.headers["if-none-match"];
+  if (ifMatch !== undefined && ifNoneMatch !== undefined) {
+    throw new BadRequest("Cannot specify both If-Match and If-None-Match");
+  }
+  if (ifNoneMatch !== undefined && (typeof ifNoneMatch !== "string" || ifNoneMatch.trim() !== "*")) {
+    throw new BadRequest('Only If-None-Match: "*" is supported');
+  }
+  if (ifMatch !== undefined && (typeof ifMatch !== "string" || ifMatch.trim() === "")) {
+    throw new BadRequest("If-Match header must not be empty");
+  }
+
+  const blobName = preferencesBlobName(user);
+  const trimmedIfMatch = typeof ifMatch === "string" ? ifMatch.trim() : "";
+  const isStrongQuotedIfMatch = /^"[^"]+"$/.test(trimmedIfMatch);
+
+  // Preferences are capped at META_LIMIT (8 KiB), so validate the body first
+  // (returning 400/413 for bad/oversized payloads) before one conditional write.
+  const { body, preferences } = await readPreferences(ctx);
+  let etag;
+  if (ifNoneMatch !== undefined) {
+    etag = await store.put(blobName, body, { ifNotExists: true, contentType: "application/json" });
+    if (!etag) throw new PreconditionFailedError("Preferences were changed elsewhere");
+  } else if (ifMatch !== undefined) {
+    try {
+      if (trimmedIfMatch === "*") {
+        etag = await store.put(blobName, body, { ifMatch: "*", contentType: "application/json" });
+      } else if (isStrongQuotedIfMatch) {
+        etag = await store.put(blobName, body, { ifMatch: trimmedIfMatch, contentType: "application/json" });
+      } else {
+        const current = await store.getProperties(blobName);
+        if (!current || normalizeEtag(trimmedIfMatch) !== normalizeEtag(current.etag)) {
+          throw new PreconditionFailedError("Preferences were changed elsewhere");
+        }
+        etag = await store.put(blobName, body, { ifMatch: current.etag, contentType: "application/json" });
+      }
+    } catch (err) {
+      if (err instanceof PreconditionFailedError) {
+        throw new PreconditionFailedError("Preferences were changed elsewhere");
+      }
+      throw err;
+    }
+  } else {
+    etag = await store.put(blobName, body, { contentType: "application/json" });
+  }
+  res.setHeader("ETag", etag);
+  json(res, 200, {
+    preferences,
     size: body.length,
     etag,
     updatedAt: new Date().toISOString(),

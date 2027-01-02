@@ -90,7 +90,7 @@ index 32b5be1..1f7de98 100644
              </div>
            );
          }}
-@@ -916,6 +914,13 @@ const ExcalidrawWrapper = () => {
+@@ -916,6 +914,15 @@ const ExcalidrawWrapper = () => {
  
          <AppSidebar />
  
@@ -98,6 +98,8 @@ index 32b5be1..1f7de98 100644
 +          <CloudDrawings
 +            excalidrawAPI={excalidrawAPI}
 +            isCollaborating={isCollaborating}
++            appTheme={appTheme}
++            setAppTheme={setAppTheme}
 +          />
 +        )}
 +

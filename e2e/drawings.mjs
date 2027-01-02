@@ -1778,6 +1778,264 @@ try {
   await lzCtx.close();
   results.drawingThumbnailsLazyAndMobile = true;
 
+  // 34. Cloud-synced editor preferences (Issue #21): 404 no-eager-PUT, two-context
+  //     sync (dark theme, gridModeEnabled, default style), system auto-follow,
+  //     cross-tab sync without ping-pong, active drawing preservation, 412 merge,
+  //     and sign-out cleanup leaving cloud preferences intact.
+  step("34. Cloud-synced editor preferences");
+  const prefApiCalls = [];
+  const pCtxA = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pA = await pCtxA.newPage();
+  pA.on("pageerror", (e) => errors.push(`PrefA: ${e.message}`));
+  pA.on("response", (r) => {
+    if (r.url().includes("/api/v2/me/preferences")) {
+      prefApiCalls.push(`${r.request().method()} ${r.status()}`);
+    }
+  });
+  await pA.goto(BASE + "/");
+  await pA.waitForSelector("canvas", { timeout: 20000 });
+  await pA.waitForTimeout(1500);
+  // Fresh user with 404 preferences must NOT eagerly PUT defaults on load.
+  assert.ok(prefApiCalls.some((c) => c === "GET 404"), `Expected initial GET 404, got ${JSON.stringify(prefApiCalls)}`);
+  assert.ok(!prefApiCalls.some((c) => c.startsWith("PUT ")), `Expected no eager PUT on 404, got ${JSON.stringify(prefApiCalls)}`);
+
+  // Toggle dark theme (Alt+Shift+D) and grid visibility (Ctrl+').
+  await pA.mouse.click(640, 450);
+  await pA.keyboard.press("Alt+Shift+d");
+  await pA.waitForFunction(() => localStorage.getItem("excalidraw-theme") === "dark", null, { timeout: 5000 });
+  await pA.keyboard.press("Control+Quote");
+  await pA.waitForFunction(
+    () => {
+      try { return JSON.parse(localStorage.getItem("excalidraw-state") || "{}").gridModeEnabled === true; } catch { return false; }
+    },
+    null,
+    { timeout: 5000 },
+  );
+  // Wait for debounced PUT to succeed.
+  let syncedPrefs = null;
+  for (let i = 0; i < 40; i++) {
+    syncedPrefs = await pA.evaluate(async () => {
+      const r = await fetch("/api/v2/me/preferences", { cache: "no-store" });
+      return { status: r.status, body: r.status === 200 ? await r.json() : null };
+    });
+    if (syncedPrefs.status === 200 && syncedPrefs.body?.themeMode === "dark" && syncedPrefs.body?.gridModeEnabled === true) {
+      break;
+    }
+    await pA.waitForTimeout(250);
+  }
+  assert.equal(syncedPrefs?.status, 200, `Expected debounced PUT to create preferences, got ${JSON.stringify(syncedPrefs)}`);
+  assert.equal(syncedPrefs?.body?.themeMode, "dark");
+  assert.equal(syncedPrefs?.body?.gridModeEnabled, true);
+
+  // Set a default stroke color via API PUT (making pA's ETag stale), then
+  // verify frontend 412 conflict merge preserves BOTH pA's toggle and the
+  // server's defaultElementStyles.
+  const seededPref = await pA.evaluate(async () => {
+    const g = await fetch("/api/v2/me/preferences", { cache: "no-store" });
+    const etag = g.headers.get("etag");
+    const cur = await g.json();
+    const put = await fetch("/api/v2/me/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ ...cur, defaultElementStyles: { strokeColor: "#1971c2", opacity: 80 } }),
+    });
+    const stale = await fetch("/api/v2/me/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ themeMode: "light" }),
+    });
+    return { putStatus: put.status, staleStatus: stale.status };
+  });
+  assert.equal(seededPref.putStatus, 200);
+  assert.equal(seededPref.staleStatus, 412);
+
+  await pA.mouse.click(640, 450);
+  await pA.keyboard.press("Control+Quote"); // gridModeEnabled -> false (triggers 412 -> refetch -> merge)
+  let mergedPrefs = null;
+  for (let i = 0; i < 40; i++) {
+    mergedPrefs = await pA.evaluate(async () => (await fetch("/api/v2/me/preferences", { cache: "no-store" })).json());
+    if (mergedPrefs.gridModeEnabled === false) break;
+    await pA.waitForTimeout(250);
+  }
+  assert.equal(mergedPrefs?.gridModeEnabled, false, `Expected 412 merge to save gridModeEnabled=false, got ${JSON.stringify(mergedPrefs)}`);
+  assert.equal(mergedPrefs?.defaultElementStyles?.strokeColor, "#1971c2", `Expected 412 merge to preserve strokeColor, got ${JSON.stringify(mergedPrefs)}`);
+  assert.equal(mergedPrefs?.defaultElementStyles?.opacity, 80, `Expected 412 merge to preserve opacity, got ${JSON.stringify(mergedPrefs)}`);
+  // Toggle gridModeEnabled back to true for Browser B check below.
+  await pA.keyboard.press("Control+Quote");
+  let reenabledPrefs = null;
+  for (let i = 0; i < 40; i++) {
+    reenabledPrefs = await pA.evaluate(async () => (await fetch("/api/v2/me/preferences", { cache: "no-store" })).json());
+    if (reenabledPrefs.gridModeEnabled === true) break;
+    await pA.waitForTimeout(250);
+  }
+  assert.equal(reenabledPrefs?.gridModeEnabled, true);
+
+  // Browser B (fresh context) signs in and automatically adopts dark, grid, and strokeColor.
+  const pCtxB = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
+  const pB = await pCtxB.newPage();
+  pB.on("pageerror", (e) => errors.push(`PrefB: ${e.message}`));
+  await pB.goto(BASE + "/");
+  await pB.waitForSelector("canvas", { timeout: 20000 });
+  await pB.waitForFunction(() => document.querySelector(".excalidraw")?.classList.contains("theme--dark"), null, { timeout: 10000 });
+  await pB.waitForFunction(
+    () => {
+      try {
+        const s = JSON.parse(localStorage.getItem("excalidraw-state") || "{}");
+        return s.gridModeEnabled === true && s.currentItemStrokeColor === "#1971c2" && s.currentItemOpacity === 80;
+      } catch {
+        return false;
+      }
+    },
+    null,
+    { timeout: 10000 },
+  );
+
+  // Switch themeMode to "system" on server & open fresh Browser C to test prefers-color-scheme auto-follow.
+  await pA.evaluate(async () => {
+    const g = await fetch("/api/v2/me/preferences", { cache: "no-store" });
+    const etag = g.headers.get("etag");
+    const cur = await g.json();
+    await fetch("/api/v2/me/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify({ ...cur, themeMode: "system" }),
+    });
+  });
+  const pCtxC = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
+  const pC = await pCtxC.newPage();
+  pC.on("pageerror", (e) => errors.push(`PrefC: ${e.message}`));
+  await pC.goto(BASE + "/");
+  await pC.waitForSelector("canvas", { timeout: 20000 });
+  await pC.waitForFunction(
+    () => localStorage.getItem("excalidraw-theme") === "system" && document.querySelector(".excalidraw")?.classList.contains("theme--dark"),
+    null,
+    { timeout: 10000 },
+  );
+  await pC.emulateMedia({ colorScheme: "light" });
+  await pC.waitForFunction(
+    () => !document.querySelector(".excalidraw")?.classList.contains("theme--dark"),
+    null,
+    { timeout: 5000 },
+  );
+
+  // Cross-tab sync: Tab B2 receives change made in Tab B1 without ping-pong PUTs.
+  const pB2 = await pCtxB.newPage();
+  let b2Puts = 0;
+  let b2Gets = 0;
+  pB2.on("pageerror", (e) => errors.push(`PrefB2: ${e.message}`));
+  pB2.on("request", (req) => {
+    if (req.url().includes("/api/v2/me/preferences")) {
+      if (req.method() === "PUT") b2Puts += 1;
+      if (req.method() === "GET") b2Gets += 1;
+    }
+  });
+  await pB2.goto(BASE + "/");
+  await pB2.waitForSelector("canvas", { timeout: 20000 });
+  await pB2.waitForFunction(() => document.querySelector(".excalidraw")?.classList.contains("theme--dark"), null, { timeout: 10000 });
+  await pB2.waitForTimeout(1000);
+  const b2GetsBefore = b2Gets;
+  await pB.mouse.click(640, 450);
+  await pB.keyboard.press("Alt+Shift+d");
+  await pB2.waitForFunction(
+    () => !document.querySelector(".excalidraw")?.classList.contains("theme--dark"),
+    null,
+    { timeout: 10000 },
+  );
+  await pB2.waitForTimeout(1200);
+  assert.ok(b2Gets > b2GetsBefore, `Expected cross-tab storage event to trigger GET in sibling tab (before=${b2GetsBefore}, after=${b2Gets})`);
+  assert.equal(b2Puts, 0, `Cross-tab sync must not trigger ping-pong PUTs from sibling tab, got ${b2Puts}`);
+  await pB2.close();
+
+  // Sign-out clears local preference keys while cloud preferences remain on server.
+  await pB.route("**/.auth/logout**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "signed-out" }));
+  await openDialog(pB);
+  await pB.getByTestId("cloud-drawings-signout").click();
+  await pB.waitForURL("**/.auth/logout**", { timeout: 10000 });
+  const localAfterSignOut = await pB.evaluate(() => ({
+    theme: localStorage.getItem("excalidraw-theme"),
+    sync: localStorage.getItem("excalidraw-azure-preferences-sync"),
+    rev: localStorage.getItem("excalidraw-azure-preferences-rev"),
+    state: localStorage.getItem("excalidraw-state"),
+  }));
+  assert.equal(localAfterSignOut.theme, null);
+  assert.equal(localAfterSignOut.sync, null);
+  assert.equal(localAfterSignOut.rev, null);
+  if (localAfterSignOut.state) {
+    const parsedState = JSON.parse(localAfterSignOut.state);
+    assert.notEqual(parsedState.gridModeEnabled, true, "excalidraw-state must not retain signed-out user's gridModeEnabled");
+    assert.notEqual(parsedState.currentItemStrokeColor, "#1971c2", "excalidraw-state must not retain signed-out user's strokeColor");
+  }
+  const serverAfterSignOut = await pA.evaluate(async () => (await fetch("/api/v2/me/preferences", { cache: "no-store" })).status);
+  assert.equal(serverAfterSignOut, 200);
+
+  // Shared-browser user-switch isolation: pre-seeded foreign userId + pendingPatch
+  // must be wiped and never uploaded to the signed-in user's preferences.
+  const pCtxSwitch = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  let switchPuts = 0;
+  const pSw = await pCtxSwitch.newPage();
+  pSw.on("pageerror", (e) => errors.push(`PrefSw: ${e.message}`));
+  pSw.on("request", (req) => {
+    if (req.url().includes("/api/v2/me/preferences") && req.method() === "PUT") switchPuts += 1;
+  });
+  await pSw.addInitScript(() => {
+    localStorage.setItem("excalidraw-theme", "dark");
+    localStorage.setItem(
+      "excalidraw-azure-preferences-sync",
+      JSON.stringify({
+        userId: "foreign-user-oid",
+        initialized: true,
+        etag: '"e1"',
+        pendingPatch: { themeMode: "light" },
+        seq: 5,
+        pendingKeepalive: null,
+      }),
+    );
+  });
+  await pSw.goto(BASE + "/");
+  await pSw.waitForSelector("canvas", { timeout: 20000 });
+  await pSw.waitForFunction(() => {
+    try {
+      const m = JSON.parse(localStorage.getItem("excalidraw-azure-preferences-sync") || "null");
+      return m && m.userId && m.userId !== "foreign-user-oid";
+    } catch {
+      return false;
+    }
+  }, null, { timeout: 10000 });
+  await pSw.waitForTimeout(1200);
+  const swMeta = await pSw.evaluate(() => JSON.parse(localStorage.getItem("excalidraw-azure-preferences-sync") || "null"));
+  assert.equal(switchPuts, 0, `User switch must never upload foreign pendingPatch, got ${switchPuts} PUTs`);
+  assert.deepEqual(swMeta.pendingPatch, {}, "User switch must wipe foreign pendingPatch");
+  await pCtxSwitch.close();
+
+  // Active-drawing preservation: opening a drawing with gridSize: 40 must NOT
+  // overwrite cloud preferences.
+  const gridDoc = await pA.evaluate(async () => {
+    const res = await fetch("/api/v2/me/drawings?name=Pref%20Grid%20Doc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "excalidraw",
+        version: 2,
+        elements: [{ id: "pref-grid-el", type: "rectangle", x: 10, y: 10, width: 100, height: 60, version: 1, versionNonce: 1, isDeleted: false, strokeColor: "#1e1e1e", backgroundColor: "transparent", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, opacity: 100, angle: 0, groupIds: [], frameId: null, roundness: null, seed: 1, boundElements: null, updated: 1, link: null, locked: false }],
+        appState: { gridSize: 40 },
+        files: {},
+      }),
+    });
+    return res.json();
+  });
+  await openDialog(pA);
+  await pA.locator(`[data-testid="cloud-drawing-item"][data-drawing-id="${gridDoc.id}"] .CloudDrawingsDialog__item-open`).click();
+  await waitForTrigger(pA, /Pref Grid Doc/);
+  await pA.waitForTimeout(1500);
+  const prefsAfterOpen = await pA.evaluate(async () => (await fetch("/api/v2/me/preferences", { cache: "no-store" })).json());
+  assert.notEqual(prefsAfterOpen.gridSize, 40, `Opening drawing with gridSize=40 must not overwrite cloud prefs: ${JSON.stringify(prefsAfterOpen)}`);
+  await pA.evaluate(async (id) => { await fetch(`/api/v2/me/drawings/${id}`, { method: "DELETE" }); }, gridDoc.id);
+
+  await pCtxC.close();
+  await pCtxB.close();
+  await pCtxA.close();
+  results.cloudPreferences = true;
+
   await a.screenshot({ path: "drawings-a.png" });
   await b.screenshot({ path: "drawings-b.png" });
 } catch (err) {

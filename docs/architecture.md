@@ -244,6 +244,21 @@ top right, or from **Menu → My drawings**.
   both tabs' additions and respecting explicit deletions), and trigger
   immediate flushes for `#addLibrary=` URL imports. On sign-out, a
   terminal guard wipes local IDB/metadata without overwriting the server.
+- **Cloud-synced editor preferences:** `useCloudPreferences` syncs
+  `themeMode` (`"light" | "dark" | "system"` using upstream
+  `useHandleAppTheme()` and `prefers-color-scheme`), `gridModeEnabled`,
+  `gridSize`, `gridStep`, and `defaultElementStyles` (`currentItem*`) to
+  `users/<oid>/preferences.json` (≤8 KiB `META_LIMIT`, strict backend
+  allowlist). Startup waits for Excalidraw's async `initializeScene()` to
+  finish before applying cloud preferences or tracking local diffs;
+  loaded drawings keep their own `gridSize`/`gridStep` and programmatic
+  loads/resets never overwrite cloud preferences. Pending edits persist
+  locally in `excalidraw-azure-preferences-sync`, serialize via Web Locks
+  (`navigator.locks`), merge per-field on `412`, flush with `keepalive`
+  on hide/unload, sync sibling tabs via `storage` revision events, and
+  reset cleanly on sign-out or shared-browser account switches (without
+  calling `setAppTheme()` during sign-out so `useLayoutEffect` cannot
+  re-write `excalidraw-theme`).
 - **Thumbnails & List/Grid view:** After non-keepalive saves, creates,
   active version restores, and "Open as copy", `ThumbnailUploadScheduler`
   yields a macrotask and asynchronously renders a ≤320 px WebP/PNG
@@ -311,6 +326,8 @@ backend logs a warning); **never set it in Azure**.
 | `GET /me` | Current user (`id`, `name`) |
 | `GET /me/library` | Per-user shape library JSON + `ETag`, `X-Library-Updated-At` (`404` `"Library not found"` when empty) |
 | `PUT /me/library` | Validate (`libraryItems` array, ≤5,000 items) & save under `LIBRARY_LIMIT_BYTES` / `UploadBudget`; supports `If-Match` / `If-None-Match: *` → `412` on conflict |
+| `GET /me/preferences` | Per-user editor preferences JSON + `ETag`, `X-Preferences-Updated-At` (`404` `"Preferences not found"` when unset) |
+| `PUT /me/preferences` | Strict allowlist validation (`version`, `themeMode`, `gridModeEnabled`, `gridSize`, `gridStep`, `defaultElementStyles`) under `META_LIMIT` (8 KiB) / `UploadBudget`; supports `If-Match` / `If-None-Match: *` → `412` on conflict |
 | `GET /me/drawings` | List (`id`, `name`, `updatedAt`, `size`, `workspaceId`), newest first |
 | `POST /me/drawings?name=[&workspaceId=]` | Create from a scene JSON body → `201` + `ETag`; unknown workspace → `404` |
 | `GET /me/drawings/<id>` | Scene JSON + `ETag`, `X-Drawing-Name` |
